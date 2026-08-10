@@ -47,9 +47,8 @@ rocm-bnxt-container/
 Ethernet driver package. Get it from the adapter's product/downloads page and unpack the
 Linux RoCE user-space library source (`libbnxt_re-<version>.tar.gz`):
 
-- **P1400G** — <https://www.broadcom.com/products/ethernet-connectivity/network-adapters/p1400g>
+- **P1400G/P2200G** — <https://www.broadcom.com/products/ethernet-connectivity/network-adapters/p1400g>
   (see the **Documents & Downloads** section → Linux driver package).
-- **P2200G** — the equivalent Broadcom product/downloads page for the P2200G adapter.
 
 Alternatively, use the copy pre-staged on your cluster by the site administrators.
 
