@@ -1,0 +1,34 @@
+Bootstrap: localimage
+From: base.sif
+
+# TransferBench example, built ON TOP of the clean base.sif (ROCm + libbnxt_re).
+# `From: base.sif` is resolved relative to the build working directory — build from the repo
+# root (the Makefile does this):  make transferbench
+#
+# TransferBench dlopen()s libibverbs at runtime (it does NOT link -libverbs at build time), so
+# its NIC/RDMA executor auto-enables whenever the base image's libbnxt_re provider is present.
+# That is what lets the `a2a_n` preset drive nearest-NIC RDMA over the Broadcom bnxt_re fabric.
+
+%environment
+    export ROCM_ROOT=/opt/rocm
+    export ROCM_PATH=/opt/rocm
+    export PATH="/opt/transferbench:${ROCM_ROOT}/bin:${PATH}"
+
+%post
+    set -e
+    export ROCM_PATH=/opt/rocm
+
+    # Space-separated GPU_TARGETS (see TransferBench Makefile). Build for MI300X (gfx942) and
+    # MI355X (gfx950) so the image runs on a GPU-less build/login node too. Add/remove archs here.
+    GPU_TARGETS="gfx942 gfx950"
+
+    cd /opt
+    git clone --depth 1 https://github.com/ROCm/TransferBench.git transferbench-src
+    cd transferbench-src
+    make GPU_TARGETS="${GPU_TARGETS}"
+    mkdir -p /opt/transferbench
+    cp -f TransferBench /opt/transferbench/TransferBench
+    ls -la /opt/transferbench/TransferBench
+
+%runscript
+    exec /opt/transferbench/TransferBench "$@"

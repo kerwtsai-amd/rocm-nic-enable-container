@@ -1,139 +1,185 @@
 # ROCm bnxt Container
 
-An [Apptainer](https://apptainer.org/) (Singularity) container definition that layers the
-Broadcom **libbnxt_re** userspace RoCE provider on top of a ROCm base image, so that
-RCCL/UCX inside the container can use **GPU Direct RDMA over a 400G RoCEv2 fabric**
-(Broadcom NetXtreme / Thor2 `bnxt_re` NICs). The image also builds and ships
-[rocHPL](https://github.com/ROCm/rocHPL) (HPL Linpack) as a ready-to-run multi-node
-GPU benchmark, launched via Slurm + Open MPI (PMIx) + UCX.
+A **clean ROCm base container** that adds the Broadcom **libbnxt_re** userspace RoCE
+provider on top of a ROCm image, so RCCL/UCX/IBVerbs workloads inside the container can use
+**GPU Direct RDMA over a 400G RoCEv2 fabric** (Broadcom NetXtreme / Thor2 `bnxt_re` NICs).
 
-Built and tested on AMD Instinct **MI300X / MI355X** nodes.
+The base image bakes in **no workload** — it is just ROCm + `libbnxt_re` + the rdma-core /
+ibverbs stack + build tooling. Runnable benchmarks live under `examples/`, each of which
+bootstraps **`From: base.sif`** and adds its workload on top.
+
+It targets the Broadcom 400G RDMA adapters — **P1400G**
+([product page](https://www.broadcom.com/products/ethernet-connectivity/network-adapters/p1400g))
+and **P2200G** — running the `bnxt_en` / `bnxt_re` driver stack. Built and tested on AMD
+Instinct **MI300X / MI355X** nodes.
 
 ## Repository layout
 
 | Path | Purpose |
 | --- | --- |
-| `rochpl-bnxt.def` | Apptainer definition: ROCm base + `libbnxt_re` provider + UCX/OpenMPI + rocHPL. |
-| `build_apptainer.sh` | Builds `rochpl-bnxt.sif` (sets a large `APPTAINER_TMPDIR` scratch dir). |
-| `run_apptainer.sh` | Slurm launcher: submits itself, then `srun --mpi=pmix apptainer exec` per rank. |
-| `run/gpu_affinity_wrapper.sh` | Pins one GPU per rank + its closest `bnxt_re` NIC (rail-optimized RoCE). |
-| `run/HPL-mi300x-{1,2,4,6}N.dat` | MI300X HPL inputs (`NB=640`, `N`/`P`/`Q` sized per node count). |
-| `run/HPL-mi355x-{1,2,4,6}N.dat` | MI355X HPL inputs. |
-| `run/HPL-sanity.dat` | Small `N=100000` sanity run (~1–2 min on 1 node / 8 GPUs). |
+| `base.def` | Clean base image: ROCm + `libbnxt_re` provider + rdma-core/ibverbs + build tooling. |
+| `Makefile` | `make base`, `make rochpl`, `make transferbench`, `make examples`, `make all`, `make clean`. |
+| `examples/transferbench/` | TransferBench built on `base.sif`; `a2a_n` all-to-all over nearest-NIC RDMA. |
+| `examples/rochpl/` | [rocHPL](https://github.com/ROCm/rocHPL) (HPL Linpack) built on `base.sif`; multi-node via MPI/PMIx. |
 
-Large / non-redistributable artifacts are **not** committed (see `.gitignore`):
-the built `*.sif` image and the Broadcom `libbnxt_re-*.tar.gz` provider source.
+Large / non-redistributable artifacts are **not** committed (see `.gitignore`): the built
+`*.sif` images and the Broadcom `libbnxt_re-*.tar.gz` provider source.
 
 ## Prerequisites
 
-- An Apptainer/Singularity install (`apptainer` on `$PATH`).
+- An Apptainer/Singularity install (`apptainer` on `$PATH`) and GNU `make`.
 - A Slurm cluster with AMD Instinct GPUs and Broadcom `bnxt_re` RoCE NICs.
-- **The Broadcom `libbnxt_re` provider source tarball.**
+- **The Broadcom `libbnxt_re` provider source tarball** (only needed to build `base.sif`).
 
 ### Obtaining the `libbnxt_re` tarball
 
-The container compiles Broadcom's userspace RoCE driver from source. That source is
-**proprietary Broadcom software** and is therefore *not* included in this repository.
-Obtain it yourself and drop it **next to `rochpl-bnxt.def`** before building:
+The base image compiles Broadcom's userspace RoCE driver (`libbnxt_re`) from source. That
+source is **proprietary Broadcom software** and is therefore *not* included in this
+repository. Obtain it yourself and drop it **next to `base.def`** before building:
 
 ```
 rocm-bnxt-container/
-├── rochpl-bnxt.def
-└── libbnxt_re-236.1.155.0.tar.gz   <-- you provide this
+├── base.def
+└── libbnxt_re-<version>.tar.gz     <-- you provide this
 ```
 
-Sources for the tarball:
-- Broadcom's NetXtreme driver package (from Broadcom support / your NIC vendor), or
-- the copy provided/pre-staged on your cluster by the site administrators.
+**Where to download it.** The userspace RoCE driver ships inside Broadcom's NetXtreme-E
+Ethernet driver package. Get it from the adapter's product/downloads page and unpack the
+Linux RoCE user-space library source (`libbnxt_re-<version>.tar.gz`):
 
-`rochpl-bnxt.def` references version **`236.1.155.0`** (soname `rdmav57`, for
-rdma-core 50+). To use a different version, edit the `%files` line and the
-`BNXT_TARBALL` / directory names in `%post`.
+- **P1400G** — <https://www.broadcom.com/products/ethernet-connectivity/network-adapters/p1400g>
+  (see the **Documents & Downloads** section → Linux driver package).
+- **P2200G** — the equivalent Broadcom product/downloads page for the P2200G adapter.
 
-## Build
+Alternatively, use the copy pre-staged on your cluster by the site administrators.
+
+> **Match the host version.** The `libbnxt_re` version built into the container should
+> match the version running on the host — a large userspace/kernel mismatch can break RoCE
+> or degrade performance. **First find the host version (below), then download that same
+> version** and build with `make base BNXT_VERSION=<x.y.z.w>`.
+
+### Finding the host's current `libbnxt_re` version
+
+Run these on a **compute node** (where the `bnxt_re` NICs live) to discover the version to
+match:
+
+```bash
+# 1) Userspace RoCE provider installed on the host (the number you want to match):
+#    e.g. "libbnxt_re-236.1.155.0" or a "version 2xx.x.xxx.x" string.
+strings /usr/lib/x86_64-linux-gnu/libibverbs/libbnxt_re-rdmav*.so 2>/dev/null \
+  | grep -iE 'libbnxt_re[-_ ]?[0-9]+|version[ :][0-9]+' | head
+dpkg -l 2>/dev/null | grep -i bnxt        # Debian/Ubuntu package, if installed that way
+rpm -qa 2>/dev/null   | grep -i bnxt      # RHEL/SLES
+
+# 2) Kernel-side bnxt_re / bnxt_en driver + firmware (sanity cross-check):
+modinfo bnxt_re 2>/dev/null | grep -i '^version'
+cat /sys/module/bnxt_re/version 2>/dev/null
+ethtool -i "$(ls /sys/class/infiniband/bnxt_re0/device/net 2>/dev/null | head -1)" \
+  2>/dev/null | grep -iE 'driver|version|firmware'
+
+# 3) Confirm the RDMA device is up:
+rdma link          # expect bnxt_re* links ACTIVE
+ibv_devinfo -v 2>/dev/null | grep -iE 'hca_id|fw_ver'
+```
+
+Use the version reported in step (1) as `BNXT_VERSION` when building the base.
+
+## Building
+
+Everything is driven by the `Makefile`. Example images bootstrap `From: base.sif`, and that
+path is resolved relative to the build working directory — so **always run `make` from the
+repo root** (the Makefile handles this for you).
 
 ```bash
 module load apptainer          # if your site uses Lmod
 
-# Default: scratch in /tmp/apptainer-build-$USER
-./build_apptainer.sh
+# 1) Clean base image (needs libbnxt_re-<BNXT_VERSION>.tar.gz next to base.def):
+make base                      # default BNXT_VERSION=236.1.155.0
+make base BNXT_VERSION=234.0.154.0
 
-# ROCm "complete" images need ~15–25 GB+ scratch. On nodes with a small /tmp, point
-# APPTAINER_TMPDIR at a big filesystem (a small/full scratch truncates the squashfs):
-APPTAINER_TMPDIR=/path/to/big/fs/apptainer-build ./build_apptainer.sh
+# 2) Example images (each depends on base.sif and rebuilds base if needed):
+make transferbench             # -> examples/transferbench/transferbench.sif
+make rochpl                    # -> examples/rochpl/rochpl.sif
+
+make examples                  # both examples
+make all                       # base + examples
+make clean                     # remove built *.sif
 ```
 
-This produces `rochpl-bnxt.sif` in the repo directory.
-
-## Run (rocHPL over RoCE)
-
-`run_apptainer.sh` resolves `REPO`/`SIF` from its own location, so it works from any
-checkout path. Do **not** `sbatch` it directly — run it as `./run_apptainer.sh`; it
-creates a timestamped `logs/run_<ts>/{logs,results}` folder and submits itself.
+ROCm "complete" images need a large scratch area (~15–25 GB+) during the base build. If
+`/tmp` is small, point the scratch dir at a big filesystem:
 
 ```bash
+make base APPTAINER_TMPDIR=/path/to/big/fs/apptainer-build
+```
+
+## Example: TransferBench `a2a_n` (all-to-all over nearest-NIC RDMA)
+
+`a2a_n` is a **single-node** preset: for every SRC→DST GPU pair it drives an RDMA transfer
+using the NIC closest to the SRC GPU to read and the NIC closest to the DST GPU to write,
+then prints a SRC×DST bandwidth matrix. TransferBench `dlopen()`s libibverbs at runtime, so
+the base image's `libbnxt_re` provider is what enables the `bnxt_re` RoCE path — no MPI needed.
+
+```bash
+make base && make transferbench
+cd examples/transferbench
+
+./run_a2a_n.sh                          # 1 node x 8 GPU, default size sweep
+SIZE=268435456 ./run_a2a_n.sh           # fixed 256 MiB transfers
+NUM_QUEUE_PAIRS=2 ./run_a2a_n.sh        # more queue pairs per NIC transfer
+CLOSEST_NIC=2,3,1,0,8,9,6,5 ./run_a2a_n.sh   # override the per-GPU nearest-NIC mapping
+```
+
+Output lands in `examples/transferbench/logs/run_<ts>/results/a2a_n.out` (the full stdout,
+including the bandwidth matrix and aggregate BW). You can also run it directly for a quick
+check: `apptainer exec --rocm transferbench.sif /opt/transferbench/TransferBench a2a_n`.
+
+## Example: rocHPL (HPL Linpack, multi-node)
+
+rocHPL builds and bundles its own OpenMPI + UCX (under `tpl/`) linking against the base
+image's rdma-core/ibverbs, so multi-node runs use `bnxt_re` RoCE via PMIx.
+
+```bash
+make base && make rochpl
+cd examples/rochpl
+
 NODES=1 HPL_INPUT=HPL-mi300x-1N.dat ./run_apptainer.sh          # 8-GPU MI300X
 NODES=4 HPL_INPUT=HPL-mi300x-4N.dat ./run_apptainer.sh          # 32-GPU MI300X
-NODES=2 P=8 Q=2 HPL_INPUT=HPL-mi300x-2N.dat ./run_apptainer.sh  # override the grid
-NODES=1 HPL_INPUT=HPL-sanity.dat ./run_apptainer.sh             # quick sanity check
+NODES=1 HPL_INPUT=HPL-sanity.dat    ./run_apptainer.sh          # quick sanity (~1-2 min)
 ```
 
-`HPL_INPUT` (a `.dat` in `run/`) carries the full HPL problem (`Ns`, `NBs`, `Ps`, `Qs`).
-`NODES` sizes the Slurm allocation (8 GPUs/ranks each); `P`/`Q` default to the `.dat`'s
-`Ps`/`Qs`. The launcher checks `P*Q == NODES*8` and aborts on a mismatch, so pick the
-`.dat` whose node count matches `NODES`.
+Do **not** `sbatch run_apptainer.sh` directly — run it as `./run_apptainer.sh`; it creates a
+timestamped `logs/run_<ts>/{logs,results}` folder and submits itself. `HPL_INPUT` (a `.dat`
+in `run/`) carries the full HPL problem (`Ns`, `NBs`, `Ps`, `Qs`); `NODES` sizes the Slurm
+allocation (8 GPUs/ranks each). The launcher checks `P*Q == NODES*8` and aborts on a mismatch.
+The score is the `WR...` line (last column = GFLOP/s); per-rank GPU/NIC pinning lives in
+`run/gpu_affinity_wrapper.sh` (rail-optimized RoCE).
 
-### Environment variables
+## Networking notes (apply to both examples)
 
-| Var | Default | Meaning |
-| --- | --- | --- |
-| `HPL_INPUT` | *(required)* | HPL `.dat` in `run/` (e.g. `HPL-mi300x-4N.dat`). |
-| `NODES` | `1` | Number of nodes (8 GPUs / ranks each). |
-| `PARTITION` | `mi3008x` | Slurm partition (use an MI300X-only one to avoid mixed-node PMIx crashes). |
-| `P` / `Q` | from `.dat` | Process grid; `P * Q` must equal `NODES*8`. |
-| `ROCHPL_REPO` | this repo dir | Override the repo directory. |
-| `ROCHPL_SIF` | `<repo>/rochpl-bnxt.sif` | Override the container image. |
-| `SRUN_MPI` | `pmix` | `srun --mpi=` value (PMIx; `pmi2` alone yields singleton ranks). |
+- Per-rank NIC selection is rail-optimized: each GPU uses its closest `bnxt_re` NIC. Verify
+  the device names on your node with `rdma link` and adjust the mapping if they differ
+  (`run/gpu_affinity_wrapper.sh` for rocHPL; `CLOSEST_NIC=` for TransferBench).
+- `apptainer exec --rocm` injects the host GPU stack; the launchers bind `/usr/share/libdrm`
+  to silence `amdgpu.ids` warnings when the host provides it.
+- For rocHPL multi-node: use **PMIx** (`SRUN_MPI=pmix`); `--mpi=pmi2` alone yields singleton
+  ranks. Force `OMPI_MCA_pml=ucx` and keep `OMPI_MCA_btl=self,vader`; UCX drives `bnxt_re`
+  for the inter-node transport (do not force ethernet via `UCX_NET_DEVICES=ens...`).
 
-### Output
+## Selecting the `libbnxt_re` version
 
+The version is parametrized in `base.def` via the `{{ BNXT_VERSION }}` Apptainer build arg,
+which the Makefile passes for you (default **`236.1.155.0`**, resolving to soname `rdmav57`,
+required for rdma-core 50+). To build a different version, place the matching
+`libbnxt_re-<x.y.z.w>.tar.gz` next to `base.def` and run:
+
+```bash
+make base BNXT_VERSION=<x.y.z.w>
 ```
-logs/run_<YYYYmmdd_HHMMSS>_<pid>/
-├── logs/     slurm-<jobid>.out / .err
-└── results/  HPL.out   (captured stdout+stderr, includes the WR result lines)
-```
-
-rocHPL prints its results to stdout (no auto output file), so the launcher tees the
-whole `srun` stream into `results/HPL.out`. The score is the `WR...` line, e.g.:
-
-```
-WR10R2R4      888960   640     4     8             254.92              1.837e+06
-```
-
-(last column = GFLOP/s).
-
-## Networking / launch notes
-
-- **PMIx** (`SRUN_MPI=pmix`) is required for correct world size; `--mpi=pmi2` alone gives
-  singleton ranks (world size 1 per rank).
-- Force `OMPI_MCA_pml=ucx` and keep `OMPI_MCA_btl=self,vader` to avoid TCP BTL peer
-  mismatches on multi-node; UCX drives `bnxt_re` for the inter-node transport.
-- Per-rank NIC selection lives in `run/gpu_affinity_wrapper.sh` (rail-optimized:
-  each GPU → its closest `bnxt_re` NIC). Do **not** force ethernet via `UCX_NET_DEVICES=ens...`.
-  Verify the device names on your node with `rdma link` and adjust the wrapper if they differ.
-- `apptainer exec --rocm` injects the host GPU stack; the launcher binds
-  `/usr/share/libdrm` to silence `amdgpu.ids` warnings when the host provides it.
-
-## Tuning HPL
-
-rocHPL weak-scales: the matrix must fit in aggregate GPU memory, so pick
-`N ~ sqrt(total_GPU_memory)` (grows ~`sqrt(NODES)`), a multiple of `NB=640`. The provided
-`.dat` files are sized to ~70–80% of HBM; grow `N` (leaving workspace headroom) for a
-higher score, keeping `P*Q == NODES*8` and the grid as square as possible.
 
 ## License
 
-The scripts and container definition in this repository are released under the
-[MIT License](LICENSE). This does **not** cover the Broadcom `libbnxt_re` provider,
-ROCm, rocHPL, or other third-party components built into the image — those remain under
-their respective licenses.
+The scripts and container definitions in this repository are released under the
+[MIT License](LICENSE). This does **not** cover the Broadcom `libbnxt_re` provider, ROCm,
+rocHPL, TransferBench, or other third-party components built into the images — those remain
+under their respective licenses.

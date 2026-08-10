@@ -1,0 +1,100 @@
+Bootstrap: docker
+From: rocm/dev-ubuntu-24.04:7.2-complete
+
+# Clean base image: ROCm + Broadcom libbnxt_re userspace RoCE provider + rdma-core/ibverbs
+# and the build tooling needed by the examples. No workload is baked in here — examples
+# (examples/*/*.def) bootstrap FROM this base.sif and add their own benchmark on top.
+
+%files
+    libbnxt_re-{{ BNXT_VERSION }}.tar.gz /root/
+
+%environment
+    export DEBIAN_FRONTEND=noninteractive
+    export TZ=UTC
+    export ROCM_ROOT=/opt/rocm
+    export ROCM_PATH=/opt/rocm
+    export PATH="${ROCM_ROOT}/bin:${PATH}"
+    export LD_LIBRARY_PATH="${ROCM_ROOT}/lib:${ROCM_ROOT}/rocblas/lib"
+
+%post
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    export TZ=UTC
+    export ROCM_ROOT=/opt/rocm
+
+    apt-get update && \
+    apt-get install -y \
+        ca-certificates \
+        git \
+        cmake \
+        ninja-build \
+        pciutils \
+        infiniband-diags \
+        ibverbs-utils \
+        libibverbs-dev \
+        automake \
+        autoconf \
+        libtool \
+        m4 \
+        flex \
+        bison \
+        gcc \
+        g++ \
+        make \
+        ibacm \
+        rdmacm-utils \
+        mstflint \
+        rdma-core \
+        tar \
+        ibverbs-providers \
+        libibverbs1 \
+        librdmacm1 \
+        librdmacm-dev \
+        libnl-3-200 \
+        libnl-route-3-200 \
+        libnl-3-dev \
+        libnl-route-3-dev \
+        libnuma-dev \
+        curl \
+        wget \
+        build-essential \
+        pkg-config \
+        perl \
+        python3 \
+        util-linux \
+        libgomp1 \
+        libpmi2-0-dev \
+        libpmi2-0 \
+        libpmix-dev \
+        libpmix2t64 \
+        && rm -rf /var/lib/apt/lists/*
+
+    # Broadcom bnxt_re userspace provider ({{ BNXT_VERSION }}; 236.x → rdmav57 for rdma-core 50+).
+    # Clean tree + tar flags: tarball may ship a dirty build tree (duplicate paths, foreign
+    # uid/gid). Without --no-same-owner, extraction can hit "Operation not permitted"; without
+    # rm -rf / --overwrite, retries or hardlink-heavy archives hit "File exists".
+    BNXT_TARBALL=/root/libbnxt_re-{{ BNXT_VERSION }}.tar.gz
+    cd /tmp && rm -rf libbnxt_re-{{ BNXT_VERSION }} \
+    && tar --no-same-owner --no-same-permissions --overwrite -xzf "${BNXT_TARBALL}" \
+    && cd libbnxt_re-{{ BNXT_VERSION }} \
+    && sh autogen.sh \
+    && ./configure --prefix=/usr --sysconfdir=/etc \
+    && make -j$(nproc) \
+    && make install \
+    && VERBS_DIR=/usr/lib/x86_64-linux-gnu/libibverbs \
+    && LIB_DIR=/usr/lib/x86_64-linux-gnu \
+    && rm -f "${VERBS_DIR}"/libbnxt_re-rdmav*.so* \
+    && BNXT_SO="$(ls "${LIB_DIR}"/libbnxt_re-rdmav*.so | head -1)" \
+    && cp -fL "${BNXT_SO}" "${VERBS_DIR}/$(basename "${BNXT_SO}")" \
+    && ls -la "${VERBS_DIR}"/libbnxt_re-rdmav*.so \
+    && ldconfig \
+    && rm -rf /tmp/libbnxt_re-{{ BNXT_VERSION }} "${BNXT_TARBALL}"
+
+    # Apptainer %post sandbox may lack /lib/x86_64-linux-gnu; UCX/ROCm linker expects it.
+    if [ ! -e /lib/x86_64-linux-gnu/libc.so.6 ] && [ -e /usr/lib/x86_64-linux-gnu/libc.so.6 ]; then
+        mkdir -p /lib
+        ln -sfn /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu
+    fi
+
+%runscript
+    exec /bin/bash "$@"

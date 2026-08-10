@@ -1,0 +1,33 @@
+Bootstrap: localimage
+From: base.sif
+
+# rocHPL (HPL Linpack) example, built ON TOP of the clean base.sif (ROCm + libbnxt_re).
+# `From: base.sif` is resolved relative to the build working directory — build from the repo
+# root (the Makefile does this):  make rochpl   (or: apptainer build examples/rochpl/rochpl.sif
+# examples/rochpl/rochpl.def  run from the repo root).
+#
+# rocHPL's install.sh builds and bundles its own OpenMPI + UCX under tpl/, linking against the
+# base image's rdma-core/ibverbs so multi-node runs use bnxt_re RoCE.
+
+%environment
+    export ROCM_ROOT=/opt/rocm
+    export ROCM_PATH=/opt/rocm
+    export ROCHPL_ROOT=/opt/rochpl-src
+    export PATH="${ROCHPL_ROOT}/tpl/openmpi/bin:${ROCM_ROOT}/bin:${PATH}"
+    export LD_LIBRARY_PATH="${ROCHPL_ROOT}/tpl/openmpi/lib:${ROCM_ROOT}/lib:${ROCM_ROOT}/rocblas/lib"
+
+%post
+    set -e
+    export ROCM_ROOT=/opt/rocm
+
+    mkdir -p /opt/rochpl-src
+    cd /opt/rochpl-src
+    git clone --depth 1 --branch replace-rocm-smi-with-amd-smi https://github.com/KerwinTsaiii/rocHPL.git . \
+    && chmod +x install.sh \
+    && ./install.sh \
+        --with-rocm="${ROCM_ROOT}" \
+        --with-rocblas="${ROCM_ROOT}/rocblas" \
+        --prefix rocHPL
+
+%runscript
+    exec /bin/bash "$@"
