@@ -1,0 +1,14 @@
+# Built Apptainer/Singularity image (~8 GB) — produced by build_apptainer.sh
+*.sif
+
+# Broadcom libbnxt_re provider source tarball — proprietary, obtain separately
+# (see README "Prerequisites"). Must sit next to rochpl-bnxt.def at build time.
+*.tar.gz
+
+# Apptainer build scratch
+.apptainer-tmp/
+*/.apptainer-tmp/
+
+# Per-run output folders (logs/results) created by run_apptainer.sh
+logs/
+run_*/

@@ -1,0 +1,143 @@
+#!/bin/bash
+#SBATCH -J rochpl-apptainer
+# 1-node x 8 GPU (8 ranks) on MI300X. Override with NODES=... ./run_apptainer.sh
+#SBATCH -N 1
+#SBATCH --partition=catchall
+#SBATCH --ntasks-per-node=8
+#SBATCH --cpus-per-task=8
+#SBATCH --gres=gpu:8
+#SBATCH --mem=0
+#SBATCH --exclusive
+#SBATCH -t 4:00:00
+#
+# Open MPI 5 + Slurm: PMIx for world size (SRUN_MPI=pmix); --mpi=pmi2 alone yields singletons.
+# RoCE/UCX: force pml ucx and keep btl to self,vader (intra-node); UCX drives bnxt_re for multi-node.
+# The per-rank bnxt_re UCX_NET_DEVICES is set by gpu_affinity_wrapper.sh (do NOT force ethernet).
+# rocHPL usage: run_rochpl -P <p> -Q <q> {-N <n> --NB <nb> | -i <HPL.dat>}  (P*Q must equal ranks).
+#
+# Usage: ./run_apptainer.sh   (creates logs/run_<timestamp>/{logs,results} then submits itself)
+#   Each run -> logs/run_<YYYYmmdd_HHMMSS>/
+#                 logs/     slurm-<jobid>.out / .err
+#                 results/  HPL.out (captured stdout+stderr with the WR result lines)
+
+set -euo pipefail
+
+# Default REPO/SIF to this repo checkout (the dir holding this script). sbatch re-execs the
+# script from a Slurm spool copy, so submit mode exports ROCHPL_REPO/ROCHPL_SIF (see below) to
+# pin them for job mode; there BASH_SOURCE would point at the spool copy, not the checkout.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${ROCHPL_REPO:-${SCRIPT_DIR}}"
+SIF="${ROCHPL_SIF:-${REPO}/rochpl-bnxt.sif}"
+
+# The only two things you provide: the .dat input file (in run/) and the node count.
+#   NODES=2 HPL_INPUT=HPL-mi300x-2N.dat ./run_apptainer.sh
+# The .dat carries the full HPL problem (Ns, NBs, Ps, Qs). NODES sizes the Slurm allocation.
+HPL_INPUT="${HPL_INPUT:-}"
+NODES="${NODES:-1}"
+
+# Slurm partition. Default MI300X-only (mi3008x) so multi-node jobs queue for MI300X instead of
+# spilling onto MI350 nodes in the shared `catchall` partition (which crashes PMIx at launch). Use
+# mi3508x for MI355X.
+PARTITION="${PARTITION:-mi3008x}"
+
+if [[ -z "${HPL_INPUT}" ]]; then
+  echo "ERROR: HPL_INPUT is required, e.g. NODES=2 HPL_INPUT=HPL-mi300x-2N.dat ./run_apptainer.sh" >&2
+  exit 1
+fi
+
+# Resolve the .dat on the host (run/ first, repo root as fallback).
+HPL_DAT="${REPO}/run/${HPL_INPUT}"
+[[ ! -f "${HPL_DAT}" && -f "${REPO}/${HPL_INPUT}" ]] && HPL_DAT="${REPO}/${HPL_INPUT}"
+if [[ ! -f "${HPL_DAT}" ]]; then
+  echo "ERROR: HPL input not found: ${REPO}/run/${HPL_INPUT} or ${REPO}/${HPL_INPUT}" >&2
+  exit 1
+fi
+
+# rocHPL's run_rochpl still needs -P/-Q for its CPU/NUMA binding and node-local grid. Default
+# them from the .dat (Ps on line 11, Qs on line 12); the caller may override P and/or Q.
+P="${P:-$(awk 'NR==11{print $1}' "${HPL_DAT}")}"
+Q="${Q:-$(awk 'NR==12{print $1}' "${HPL_DAT}")}"
+RANKS=$((NODES * 8))
+if [[ -z "${P}" || -z "${Q}" || $((P * Q)) -ne ${RANKS} ]]; then
+  echo "ERROR: ${HPL_INPUT} has Ps=${P} Qs=${Q} (P*Q=$((P*Q))) but NODES=${NODES} -> ${RANKS} ranks." >&2
+  echo "       Pick the .dat whose node count matches NODES (P*Q must equal NODES*8)." >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Submit mode: not yet inside a Slurm job -> make the run folder and sbatch.
+# ---------------------------------------------------------------------------
+if [[ -z "${SLURM_JOB_ID:-}" ]]; then
+  # Append the submitter PID so a rapid sweep (multiple submits in the same second) does not
+  # collide on the 1-second timestamp and share one run dir (which would clobber HPL.out).
+  RUN_DIR="${REPO}/logs/run_$(date +%Y%m%d_%H%M%S)_$$"
+  mkdir -p "${RUN_DIR}/logs" "${RUN_DIR}/results"
+  echo "Run directory: ${RUN_DIR} (nodes=${NODES}, P=${P} Q=${Q}, input=${HPL_INPUT}, partition=${PARTITION})"
+  exec sbatch \
+    --nodes="${NODES}" \
+    --partition="${PARTITION}" \
+    --output="${RUN_DIR}/logs/slurm-%j.out" \
+    --error="${RUN_DIR}/logs/slurm-%j.err" \
+    --export=ALL,ROCHPL_REPO="${REPO}",ROCHPL_SIF="${SIF}",RUN_DIR="${RUN_DIR}",P="${P}",Q="${Q}",HPL_INPUT="${HPL_INPUT}" \
+    "$0"
+fi
+
+# ---------------------------------------------------------------------------
+# Job mode: running inside the Slurm allocation.
+# ---------------------------------------------------------------------------
+RUN_DIR="${RUN_DIR:-${REPO}/logs/run_$(date +%Y%m%d_%H%M%S)}"
+RESULTS_DIR="${RUN_DIR}/results"
+mkdir -p "${RESULTS_DIR}"
+cd "${RESULTS_DIR}"
+
+TPN_RAW="${SLURM_NTASKS_PER_NODE:-8}"
+TPN=$(echo "${TPN_RAW}" | sed -r 's/^([^.]+).*$/\1/; s/^[^0-9]*([0-9]+).*$/\1/')
+
+# GPU/NIC affinity wrapper (pins one GPU per rank + closest bnxt_re NIC). Bound into container.
+AFF_HOST="${REPO}/run/gpu_affinity_wrapper.sh"
+AFF="/opt/gpu_affinity_wrapper.sh"
+ROCHPL_BIN="/opt/rochpl-src/build/run_rochpl"
+
+# Bind the .dat into the container and point rocHPL at it (Ns/NBs come from the file; -P/-Q
+# drive run_rochpl's binding). HPL_DAT was resolved and validated above.
+DAT_IN="/opt/rochpl-src/run/${HPL_INPUT}"
+APPTAINER_BIND_DAT=( -B "${HPL_DAT}:${DAT_IN}" )
+ROCHPL_ARGS="-P ${P} -Q ${Q} -i ${DAT_IN}"
+
+INNER_CMD=$(cat <<EOF
+set -e
+export PMIX_MCA_psec=\${PMIX_MCA_psec:-native}
+export OMPI_MCA_pml=\${OMPI_MCA_pml:-ucx}
+export OMPI_MCA_btl=\${OMPI_MCA_btl:-self,vader}
+export OMPI_COMM_WORLD_RANK=\${OMPI_COMM_WORLD_RANK:-\$SLURM_PROCID}
+export OMPI_COMM_WORLD_LOCAL_RANK=\${OMPI_COMM_WORLD_LOCAL_RANK:-\$SLURM_LOCALID}
+export OMPI_COMM_WORLD_SIZE=\${OMPI_COMM_WORLD_SIZE:-\$SLURM_NTASKS}
+export OMPI_COMM_WORLD_LOCAL_SIZE=\${OMPI_COMM_WORLD_LOCAL_SIZE:-${TPN}}
+export UCX_WARN_UNUSED_ENV_VARS=n
+# Intra-node shm in a container: avoid /proc/<pid>/fd links (blocked by ptrace_scope ->
+# mm_posix "Permission denied"); use posix+sysv shm, and let rc handle inter-node.
+export UCX_POSIX_USE_PROC_LINK=n
+export UCX_TLS=\${UCX_TLS:-sm,self,rc}
+exec bash ${AFF} ${ROCHPL_BIN} ${ROCHPL_ARGS}
+EOF
+)
+
+SRUN_MPI="${SRUN_MPI:-pmix}"
+
+# Silence amdgpu.ids warnings when the host provides libdrm (compute nodes usually do).
+APPTAINER_BIND_LIBDRM=()
+if [[ -r /usr/share/libdrm/amdgpu.ids ]]; then
+  APPTAINER_BIND_LIBDRM=( -B "/usr/share/libdrm:/opt/amdgpu/share/libdrm" )
+fi
+
+# rocHPL prints its results table (WR... lines) to stdout with no auto output file;
+# tee the full srun stdout+stderr into results/HPL.out so the score is captured.
+srun --mpi="${SRUN_MPI}" --chdir="${RESULTS_DIR}" apptainer exec --rocm \
+  --pwd "${RESULTS_DIR}" \
+  -B "${AFF_HOST}:${AFF}" \
+  "${APPTAINER_BIND_DAT[@]}" \
+  "${APPTAINER_BIND_LIBDRM[@]}" \
+  "${SIF}" \
+  /bin/bash -c "${INNER_CMD}" 2>&1 | tee "${RESULTS_DIR}/HPL.out"
+
+echo "rocHPL result: ${RESULTS_DIR}/HPL.out"
