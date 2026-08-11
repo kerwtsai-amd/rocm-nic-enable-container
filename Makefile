@@ -14,7 +14,7 @@
 #     if /tmp is small:  make base APPTAINER_TMPDIR=/path/to/big/fs/apptainer-build
 
 APPTAINER        ?= apptainer
-BNXT_VERSION     ?= 236.1.155.0
+BNXT_VERSION     ?= 234.0.154.0
 BNXT_TARBALL     := libbnxt_re-$(BNXT_VERSION).tar.gz
 APPTAINER_TMPDIR ?= /tmp/apptainer-build-$(USER)
 export APPTAINER_TMPDIR
@@ -26,11 +26,13 @@ ROCHPL_SIF := examples/rochpl/rochpl.sif
 ROCHPL_DEF := examples/rochpl/rochpl.def
 TB_SIF     := examples/transferbench/transferbench.sif
 TB_DEF     := examples/transferbench/transferbench.def
+RCCL_SIF   := examples/rccl-tests/rccl-tests.sif
+RCCL_DEF   := examples/rccl-tests/rccl-tests.def
 
-.PHONY: all base examples rochpl transferbench clean help
+.PHONY: all base examples rochpl transferbench rccl-tests clean help
 
 help:
-	@echo "Targets: base | rochpl | transferbench | examples | all | clean"
+	@echo "Targets: base | rochpl | transferbench | rccl-tests | examples | all | clean"
 	@echo "  BNXT_VERSION=$(BNXT_VERSION)  (expects $(BNXT_TARBALL) next to base.def)"
 	@echo "  APPTAINER_TMPDIR=$(APPTAINER_TMPDIR)"
 
@@ -48,7 +50,7 @@ $(BNXT_TARBALL):
 	echo "       or build another version with:  make base BNXT_VERSION=<x.y.z.w>"; \
 	exit 1
 
-examples: rochpl transferbench
+examples: rochpl transferbench rccl-tests
 
 rochpl: $(ROCHPL_SIF)
 
@@ -62,5 +64,11 @@ $(TB_SIF): $(TB_DEF) $(BASE_SIF)
 	@mkdir -p "$(APPTAINER_TMPDIR)"
 	$(APPTAINER) build --force $(TB_SIF) $(TB_DEF)
 
+rccl-tests: $(RCCL_SIF)
+
+$(RCCL_SIF): $(RCCL_DEF) $(BASE_SIF)
+	@mkdir -p "$(APPTAINER_TMPDIR)"
+	$(APPTAINER) build --force $(RCCL_SIF) $(RCCL_DEF)
+
 clean:
-	rm -f $(BASE_SIF) $(ROCHPL_SIF) $(TB_SIF)
+	rm -f $(BASE_SIF) $(ROCHPL_SIF) $(TB_SIF) $(RCCL_SIF)
