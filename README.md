@@ -41,6 +41,7 @@ make base                                  # -> base.sif
 make base BNXT_VERSION=236.1.155.0         # default is 234.0.154.0
 make rccl-tests                            # -> examples/rccl-tests/rccl-tests.sif
 make examples                              # every example
+make infera                                # -> examples/infera/{infera,etcd}.sif
 make help                                  # targets, and which image each will pull
 make clean                                 # remove built *.sif
 ```
@@ -57,8 +58,8 @@ make clean                                 # remove built *.sif
 | `make base-sglang` | `base-sglang.sif` | `rocm/sgl-dev:v0.5.13.post1-ubuntu24.04-py3.14-rocm7.14` |
 
 Swap a tag without editing the def via `THEROCK_IMAGE` / `VLLM_IMAGE` / `SGLANG_IMAGE`, e.g.
-`make base-vllm VLLM_IMAGE=rocm/vllm:<other-tag>`. Note ROCm 7.14 tags the image `-full` where the
-7.2.x line used `-complete`.
+`make base-vllm VLLM_IMAGE=rocm/vllm:<other-tag>`. Note ROCm 7.14 tags the image `-full` where
+the 7.2.x line used `-complete`.
 
 Base builds need a large scratch area — roughly 25 GB for the ROCm-only images, **60 GB+** for the
 vLLM/SGLang ones, which are ~24–30 GB compressed:
@@ -77,6 +78,7 @@ builds that base first if it is missing) and has its own README:
 | [`examples/rccl-tests/`](examples/rccl-tests/) | RCCL collectives (`all_reduce`, `all_gather`, `alltoall`, …) on 1–6 nodes; UCX 1.18.0 + OpenMPI 5.0.7 + self-built RCCL. |
 | [`examples/rochpl/`](examples/rochpl/) | [rocHPL](https://github.com/ROCm/rocHPL) HPL Linpack, single- and multi-node over PMIx. |
 | [`examples/transferbench/`](examples/transferbench/) | [TransferBench](https://github.com/ROCm/TransferBench) `a2a_n`, single-node all-to-all over nearest-NIC RDMA. |
+| [`examples/infera/`](examples/infera/) | [ROCm Infera](https://rocm.docs.amd.com/projects/infera/en/latest/) LLM serving on Slurm without Kubernetes: an OpenAI-compatible router over vLLM workers, single-node or with prefill/decode **disaggregated across two nodes** (KV cache moved P→D over RoCE with Mooncake). |
 
 They build UCX/OpenMPI/RCCL against `/opt/rocm` explicitly, so stack them on `base.sif` or
 `base-therock.sif` — not on the vLLM/SGLang bases:
@@ -84,6 +86,12 @@ They build UCX/OpenMPI/RCCL against `/opt/rocm` explicitly, so stack them on `ba
 ```bash
 make rccl-tests EXAMPLE_BASE=base-therock.sif
 ```
+
+`examples/infera/` is the exception: its workload *is* the engine image, so it has no `.def` of
+its own. `make infera` builds `examples/infera/infera.sif` from `base-therock.def` over
+`INFERA_IMAGE` (`rocm/infera:vllm-v0.1.1` — ROCm 7.2.3 + vLLM + Mooncake) and pulls a small
+`examples/infera/etcd.sif` beside it. It is opt-in rather than part of `make examples`, since it
+fetches its own ~12 GB engine image instead of stacking on `EXAMPLE_BASE`.
 
 ## Finding the host `libbnxt_re` version
 
@@ -111,7 +119,9 @@ rdma link                                # expect bnxt_re* links ACTIVE
   `%environment` is sourced after the imported docker env.
 - **NIC selection is rail-optimized:** each GPU uses its closest `bnxt_re` NIC. Check the device
   names with `rdma link` and adjust the mapping if they differ (`run/gpu_affinity_wrapper.sh` for
-  rocHPL, `CLOSEST_NIC=` for TransferBench).
+  rocHPL, `CLOSEST_NIC=` for TransferBench, `run/mooncake_topo.py` for Infera). `bnxt_re4/7` are
+  storage NICs and belong in none of those mappings — a framework that auto-discovers NICs will
+  happily pick one, so pin the choice rather than leaving it to the default.
 - **rocHPL multi-node needs PMIx** (`SRUN_MPI=pmix`); `--mpi=pmi2` alone yields singleton ranks.
   Force `OMPI_MCA_pml=ucx`, keep `OMPI_MCA_btl=self,vader`, and let UCX pick `bnxt_re` rather than
   forcing ethernet with `UCX_NET_DEVICES=ens...`.

@@ -13,3 +13,6 @@
 */logs/
 run_*/
 *.out
+
+# Byte-cache from the python helpers under examples/*/run/
+__pycache__/

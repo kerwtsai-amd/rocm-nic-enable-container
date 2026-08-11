@@ -16,6 +16,11 @@ From: {{ BASE_IMAGE }}
 # No workload of our own is baked in; examples (examples/*/*.def) bootstrap FROM a base .sif.
 # Note the examples build against /opt/rocm, so they only stack on base-therock.sif.
 #
+# One example has no workload to stack and so builds from this def directly, into its own
+# directory rather than the repo root:
+#
+#   make infera         -> examples/infera/infera.sif  rocm/infera:vllm-v0.1.1   (+ vLLM, Mooncake)
+#
 # The one thing that genuinely differs between these base images is *where ROCm lives*:
 # dev-ubuntu-24.04 installs it as apt packages into /opt/rocm, while the vLLM/SGLang images ship
 # it as TheRock python wheels under site-packages (/opt/python or the /opt/venv virtualenv). That
@@ -57,10 +62,50 @@ From: {{ BASE_IMAGE }}
         echo 'export PATH="${ROCM_ROOT}/bin:${PATH}"'
         # rocm_sysdeps holds TheRock's private libnl/numactl/libdrm/elfutils copies (SONAMEs
         # rewritten, so they do not shadow the system rdma-core stack).
-        echo 'export LD_LIBRARY_PATH="${ROCM_ROOT}/lib:${ROCM_ROOT}/lib/rocm_sysdeps/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"'
+        #
+        # /usr/lib/x86_64-linux-gnu is named explicitly, even though it is already on the
+        # default loader path, because a host with `always use rocm = yes` in apptainer.conf
+        # injects its own ROCm/OpenCL/libdrm/libnuma into /.singularity.d/libs for every
+        # container (with no CLI flag to opt out). That directory goes into LD_LIBRARY_PATH,
+        # which is searched BEFORE the default path, so a host newer than the image shadows
+        # the image's own libraries -- e.g. an Ubuntu 24.04 host's libnuma.so.1 needs
+        # GLIBC_2.38 and breaks `import torch` in a 22.04-based image. Listing the multiarch
+        # dir here restores the image's own libraries ahead of the injected set.
+        echo 'export LD_LIBRARY_PATH="${ROCM_ROOT}/lib:${ROCM_ROOT}/lib/rocm_sysdeps/lib:/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"'
+        # Some base images carry a HIP_PATH pointing at a ROCm patch release they no longer
+        # contain (rocm/infera:vllm-v0.1.1 says /opt/rocm-7.2.0 but ships 7.2.3). hipconfig then
+        # reports an empty version and anything that parses it breaks -- AITER does
+        # int('') and takes vLLM's config validation down with it. Only repair a HIP_PATH that
+        # does not resolve, and only when ROCM_ROOT actually has the version file.
+        if [ ! -f "${HIP_PATH:-/nonexistent}/share/hip/version" ] && \
+           [ -f "${ROCM_ROOT}/share/hip/version" ]; then
+            echo "HIP_PATH=${HIP_PATH:-unset} does not resolve; pinning to ${ROCM_ROOT}" >&2
+            echo 'export HIP_PATH="${ROCM_ROOT}"'
+        fi
     } > /etc/rocm-bnxt.env
 
-    apt-get update && \
+    # PMIx runtime package name differs across Ubuntu releases (22.04: libpmix2,
+    # 24.04: t64 rename). Resolve it against the base image's own apt rather than hardcoding
+    # one: the wrong name makes apt exit non-zero, and this used to be one long
+    # `apt-get update && apt-get install ...` chain, where set -e does NOT fire for a failure
+    # in the middle -- so the entire rdma/build/diagnostics layer could silently not install.
+    apt-get update
+    if apt-cache show libpmix2t64 >/dev/null 2>&1; then
+        PMIX_RUNTIME=libpmix2t64
+    else
+        PMIX_RUNTIME=libpmix2
+    fi
+    echo "Using PMIX_RUNTIME=${PMIX_RUNTIME}"
+
+    # This set is the union of what the provider build needs and what the examples layered on
+    # top (rocHPL, rccl-tests) need to build UCX/OpenMPI. It is not satisfiable on every base
+    # image: an image carrying a hand-built rdma-core newer than the distro's -- as
+    # rocm/infera:vllm-v0.1.1 does, 54.x against Ubuntu 22.04's 39.x -- makes apt refuse the
+    # whole transaction rather than downgrade, e.g.
+    #   infiniband-diags : Depends: libibnetdisc5 (= 39.0-1) but it is not going to be installed
+    #   libionic-dev : Depends: libionic1 (= 54.0-167...) but 54.0-187-1 is to be installed
+    # Those images already ship everything the provider build needs, so a failure here is a
+    # warning; the hard requirements are asserted immediately afterwards instead.
     apt-get install -y \
         ca-certificates \
         git \
@@ -104,8 +149,19 @@ From: {{ BASE_IMAGE }}
         libpmi2-0-dev \
         libpmi2-0 \
         libpmix-dev \
-        libpmix2t64 \
-        && rm -rf /var/lib/apt/lists/*
+        "${PMIX_RUNTIME}" \
+    || echo "WARNING: apt could not satisfy the full package set (see above); relying on what the base image already provides" >&2
+    rm -rf /var/lib/apt/lists/*
+
+    # What the provider build genuinely cannot do without. Asserted rather than assumed, so a
+    # base image that satisfies neither apt nor these fails here with a readable message instead
+    # of somewhere inside autoconf.
+    # libtoolize, not libtool: autogen.sh runs the former, and an image can carry it without the
+    # /usr/bin/libtool wrapper (rocm/infera:vllm-v0.1.1 does).
+    for tool in gcc make libtoolize autoreconf automake pkg-config; do
+        command -v "${tool}" >/dev/null 2>&1 || { echo "ERROR: ${tool} not found and not installable"; exit 1; }
+    done
+    [ -f /usr/include/infiniband/verbs.h ] || { echo "ERROR: libibverbs headers not found and not installable"; exit 1; }
 
     # Broadcom bnxt_re userspace provider ({{ BNXT_VERSION }}).
     # Clean tree + tar flags: tarball may ship a dirty build tree (duplicate paths, foreign

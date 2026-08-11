@@ -6,6 +6,7 @@
 #   make base-sglang     # build base-sglang.sif   (same, on the ROCm 7.14 SGLang image)
 #   make rochpl          # build examples/rochpl/rochpl.sif        (needs base.sif)
 #   make transferbench   # build examples/transferbench/transferbench.sif (needs base.sif)
+#   make infera          # build examples/infera/{infera,etcd}.sif (opt-in, not in `examples`)
 #   make examples        # build every example image
 #   make all             # base + examples
 #   make clean           # remove built *.sif images
@@ -49,11 +50,22 @@ TB_DEF     := examples/transferbench/transferbench.def
 RCCL_SIF   := examples/rccl-tests/rccl-tests.sif
 RCCL_DEF   := examples/rccl-tests/rccl-tests.def
 
-.PHONY: all base base-therock base-vllm base-sglang examples rochpl transferbench rccl-tests clean help
+# The infera example is the one whose workload *is* the engine image: there is nothing of ours to
+# layer on top, so infera.sif is built straight from base-therock.def (the same provider/rdma
+# layer as the base images) over INFERA_IMAGE, rather than from a .def of its own on EXAMPLE_BASE.
+# Alongside it, a tiny etcd image for the service registry the router and workers coordinate
+# through.
+INFERA_SIF := examples/infera/infera.sif
+INFERA_IMAGE ?= rocm/infera:vllm-v0.1.1
+ETCD_SIF   := examples/infera/etcd.sif
+ETCD_IMAGE ?= quay.io/coreos/etcd:v3.5.14
+
+.PHONY: all base base-therock base-vllm base-sglang examples rochpl transferbench \
+        rccl-tests infera infera-etcd clean help
 
 help:
 	@echo "Targets: base | base-therock | base-vllm | base-sglang"
-	@echo "         rochpl | transferbench | rccl-tests | examples | all | clean"
+	@echo "         rochpl | transferbench | rccl-tests | infera | examples | all | clean"
 	@echo "  BNXT_VERSION=$(BNXT_VERSION)  (expects $(BNXT_TARBALL) next to base.def)"
 	@echo "  EXAMPLE_BASE=$(EXAMPLE_BASE)  (base image the examples bootstrap from)"
 	@echo "  APPTAINER_TMPDIR=$(APPTAINER_TMPDIR)"
@@ -61,6 +73,7 @@ help:
 	@echo "    base-therock  THEROCK_IMAGE=$(THEROCK_IMAGE)"
 	@echo "    base-vllm     VLLM_IMAGE=$(VLLM_IMAGE)"
 	@echo "    base-sglang   SGLANG_IMAGE=$(SGLANG_IMAGE)"
+	@echo "    infera        INFERA_IMAGE=$(INFERA_IMAGE)"
 
 all: base examples
 
@@ -112,5 +125,19 @@ $(RCCL_SIF): $(RCCL_DEF) $(EXAMPLE_BASE)
 	@mkdir -p "$(APPTAINER_TMPDIR)"
 	$(APPTAINER) build --build-arg BASE_IMAGE=$(EXAMPLE_BASE) --force $(RCCL_SIF) $(RCCL_DEF)
 
+# Not part of `make examples`: it pulls its own 12 GB engine image rather than stacking on
+# EXAMPLE_BASE, so it is opt-in.
+infera: $(INFERA_SIF) infera-etcd
+
+$(INFERA_SIF): $(THEROCK_DEF) $(BNXT_TARBALL)
+	@mkdir -p "$(APPTAINER_TMPDIR)"
+	$(APPTAINER) build --build-arg BASE_IMAGE=$(INFERA_IMAGE) $(BASE_ARGS) $@ $(THEROCK_DEF)
+
+infera-etcd: $(ETCD_SIF)
+
+$(ETCD_SIF):
+	$(APPTAINER) pull -F $@ docker://$(ETCD_IMAGE)
+
 clean:
-	rm -f $(BASE_SIF) $(THEROCK_SIF) $(VLLM_SIF) $(SGLANG_SIF) $(ROCHPL_SIF) $(TB_SIF) $(RCCL_SIF)
+	rm -f $(BASE_SIF) $(THEROCK_SIF) $(VLLM_SIF) $(SGLANG_SIF) $(INFERA_SIF) \
+	      $(ROCHPL_SIF) $(TB_SIF) $(RCCL_SIF) $(ETCD_SIF)
