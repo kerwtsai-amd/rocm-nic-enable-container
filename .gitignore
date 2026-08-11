@@ -10,5 +10,5 @@
 */.apptainer-tmp/
 
 # Per-run output folders (logs/results) created by the example launchers
-logs/
+*/logs/
 run_*/
