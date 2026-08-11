@@ -13,6 +13,37 @@ It targets the Broadcom 400G RDMA adapters — **P1400G**
 and **P2200G** — running the `bnxt_en` / `bnxt_re` driver stack. Built and tested on AMD
 Instinct **MI300X / MI355X** nodes.
 
+## Why this container
+
+RDMA over these Broadcom NICs needs a **userspace provider** (`libbnxt_re`) that libibverbs
+`dlopen()`s to talk to the kernel `bnxt_re` driver. Stock ROCm images ship a generic
+`rdma-core` / `ibverbs-providers` set that **does not include the Broadcom `bnxt_re`
+provider**, so inside an unmodified container:
+
+- `ibv_devinfo` / `rdma link` won't expose the `bnxt_re` devices to the app, and
+- RCCL/UCX can't open the NIC for GPU Direct RDMA — traffic silently falls back to slow
+  TCP sockets, or the job fails outright.
+
+This container fixes that by **compiling `libbnxt_re` from Broadcom's source and installing it
+into the container's ibverbs provider directory** (`/usr/lib/x86_64-linux-gnu/libibverbs/`) so
+libibverbs can drive the NIC. The work is done **once** in the clean `base.sif`; each example
+then bootstraps `From: base.sif` and only adds its workload (rocHPL / rccl-tests /
+TransferBench). That keeps the RDMA plumbing in one place, makes example images small and fast
+to rebuild, and lets you pin/verify the provider version independently of the benchmarks.
+
+> ### Important: the container and host `libbnxt_re` should match
+>
+> The userspace provider and the **kernel `bnxt_re` module are a matched pair** — they share a
+> private ABI (doorbell layout, WQE/CQE formats, uverbs command structures) and Broadcom
+> releases them together under one version number. If the `libbnxt_re` built into the container
+> is a very different version from the driver running on the host, you can hit failures to open
+> the device, wrong/garbled RDMA behavior, degraded bandwidth, or crashes.
+>
+> **So build the container's provider to match the host version.** Also mind the `rdma-core`
+> generation (the soname: `rdmav57` for rdma-core 50+, which the 236.x line uses). See
+> [Finding the host's current `libbnxt_re` version](#finding-the-hosts-current-libbnxt_re-version)
+> to discover the number, then build with `make base BNXT_VERSION=<x.y.z.w>`.
+
 ## Repository layout
 
 | Path | Purpose |
@@ -72,10 +103,9 @@ Linux RoCE user-space library source (`libbnxt_re-<version>.tar.gz`):
 
 Alternatively, use the copy pre-staged on your cluster by the site administrators.
 
-> **Match the host version.** The `libbnxt_re` version built into the container should
-> match the version running on the host — a large userspace/kernel mismatch can break RoCE
-> or degrade performance. **First find the host version (below), then download that same
-> version** and build with `make base BNXT_VERSION=<x.y.z.w>`.
+> **Match the host version** (see [Why this container → Important](#important-the-container-and-host-libbnxt_re-should-match)
+> for the rationale). First find the host version (below), download that same version, then
+> build with `make base BNXT_VERSION=<x.y.z.w>`.
 
 ### Finding the host's current `libbnxt_re` version
 
