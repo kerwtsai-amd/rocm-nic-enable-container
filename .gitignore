@@ -12,3 +12,4 @@
 # Per-run output folders (logs/results) created by the example launchers
 */logs/
 run_*/
+*.out

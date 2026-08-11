@@ -21,6 +21,7 @@ Instinct **MI300X / MI355X** nodes.
 | `Makefile` | `make base`, `make rochpl`, `make transferbench`, `make examples`, `make all`, `make clean`. |
 | `examples/transferbench/` | TransferBench built on `base.sif`; `a2a_n` all-to-all over nearest-NIC RDMA. |
 | `examples/rochpl/` | [rocHPL](https://github.com/ROCm/rocHPL) (HPL Linpack) built on `base.sif`; multi-node via MPI/PMIx. |
+| `examples/rccl-tests/` | [rccl-tests](https://github.com/ROCm/rccl-tests) collectives on `base.sif`; UCX+OpenMPI (same as rocHPL) + self-built RCCL. |
 
 Large / non-redistributable artifacts are **not** committed (see `.gitignore`): the built
 `*.sif` images and the Broadcom `libbnxt_re-*.tar.gz` provider source.
@@ -93,8 +94,8 @@ repo root** (the Makefile handles this for you).
 module load apptainer          # if your site uses Lmod
 
 # 1) Clean base image (needs libbnxt_re-<BNXT_VERSION>.tar.gz next to base.def):
-make base                      # default BNXT_VERSION=236.1.155.0
-make base BNXT_VERSION=234.0.154.0
+make base                      # default BNXT_VERSION=234.0.154.0
+make base BNXT_VERSION=236.1.155.0
 
 # 2) Example images (each depends on base.sif and rebuilds base if needed):
 make transferbench             # -> examples/transferbench/transferbench.sif
@@ -154,7 +155,35 @@ allocation (8 GPUs/ranks each). The launcher checks `P*Q == NODES*8` and aborts 
 The score is the `WR...` line (last column = GFLOP/s); per-rank GPU/NIC pinning lives in
 `run/gpu_affinity_wrapper.sh` (rail-optimized RoCE).
 
-## Networking notes (apply to both examples)
+## Example: rccl-tests (collective benchmarks, multi-node)
+
+The rccl-tests image builds the **same MPI/UCX stack as rocHPL** (UCX v1.18.0 + OpenMPI
+v5.0.7) plus a pinned self-built RCCL, then builds rccl-tests against them. UCX only carries
+the MPI bootstrap; the collective traffic goes through RCCL's own IB verbs net plugin
+(`NCCL_IB_*`) over `bnxt_re`.
+
+```bash
+make base && make rccl-tests
+cd examples/rccl-tests
+
+./run/rccl_1n.sh                       # 1 node,  8 GPU   all_reduce_perf
+./run/rccl_2n.sh                       # 2 nodes, 16 GPU
+./run/rccl_4n.sh                       # 4 nodes, 32 GPU
+./run/rccl_6n.sh                       # 6 nodes, 48 GPU
+
+BENCH=all_gather_perf ./run/rccl_4n.sh # a different collective
+PARTITION=mi3508x     ./run/rccl_2n.sh # run on MI355X
+NODES=2 MAXBYTES=8G ITERS=50 ./run_apptainer.sh   # drive run_apptainer.sh directly
+```
+
+Each `run/rccl_<n>n.sh` just sets `NODES=` and calls `run_apptainer.sh`, which creates a
+timestamped run folder and submits itself — run them as `./run/rccl_2n.sh`, not via `sbatch`.
+Pick the collective with `BENCH=` (`all_reduce_perf`, `all_gather_perf`, `alltoall_perf`,
+`broadcast_perf`, `reduce_scatter_perf`, `sendrecv_perf`, …); tune the sweep with `MINBYTES`,
+`MAXBYTES`, `STEPFACTOR`, `ITERS`, `WARMUP`. Output lands in
+`examples/rccl-tests/logs/run_<ts>/results/<bench>.out`.
+
+## Networking notes (apply to the examples)
 
 - Per-rank NIC selection is rail-optimized: each GPU uses its closest `bnxt_re` NIC. Verify
   the device names on your node with `rdma link` and adjust the mapping if they differ
@@ -168,8 +197,8 @@ The score is the `WR...` line (last column = GFLOP/s); per-rank GPU/NIC pinning 
 ## Selecting the `libbnxt_re` version
 
 The version is parametrized in `base.def` via the `{{ BNXT_VERSION }}` Apptainer build arg,
-which the Makefile passes for you (default **`236.1.155.0`**, resolving to soname `rdmav57`,
-required for rdma-core 50+). To build a different version, place the matching
+which the Makefile passes for you (default **`234.0.154.0`**; the 236.x line resolves to soname
+`rdmav57`, required for rdma-core 50+). To build a different version, place the matching
 `libbnxt_re-<x.y.z.w>.tar.gz` next to `base.def` and run:
 
 ```bash

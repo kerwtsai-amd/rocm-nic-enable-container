@@ -22,11 +22,19 @@
 
 set -euo pipefail
 
-# Default REPO/SIF to this repo checkout (the dir holding this script). sbatch re-execs the
-# script from a Slurm spool copy, so submit mode exports ROCHPL_REPO/ROCHPL_SIF (see below) to
-# pin them for job mode; there BASH_SOURCE would point at the spool copy, not the checkout.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="${ROCHPL_REPO:-${SCRIPT_DIR}}"
+# REPO resolution (robust to both `./run_apptainer.sh` and a direct `sbatch run_apptainer.sh`):
+#   1. ROCHPL_REPO     — exported by our submit path, so job mode after our own sbatch is pinned.
+#   2. SLURM_SUBMIT_DIR — set when launched via `sbatch run_apptainer.sh` directly; BASH_SOURCE
+#                         then points at the Slurm spool copy, not the checkout.
+#   3. SCRIPT_DIR      — normal submit-mode `./run_apptainer.sh` invocation.
+if [[ -n "${ROCHPL_REPO:-}" ]]; then
+  REPO="${ROCHPL_REPO}"
+elif [[ -n "${SLURM_JOB_ID:-}" && -n "${SLURM_SUBMIT_DIR:-}" ]]; then
+  REPO="${SLURM_SUBMIT_DIR}"
+else
+  REPO="${SCRIPT_DIR}"
+fi
 SIF="${ROCHPL_SIF:-${REPO}/rochpl.sif}"
 
 # The only two things you provide: the .dat input file (in run/) and the node count.

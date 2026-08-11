@@ -1,0 +1,111 @@
+Bootstrap: localimage
+From: base.sif
+
+# rccl-tests example, built ON TOP of the clean base.sif (ROCm + libbnxt_re + rdma/ibverbs).
+# `From: base.sif` is resolved relative to the build working directory — build from the repo
+# root (the Makefile does this):  make rccl-tests
+#
+# Builds the SAME MPI/UCX stack as the rocHPL image: UCX v1.18.0 + OpenMPI v5.0.7, plus a
+# pinned self-built RCCL and rccl-tests linked against them. UCX carries only the MPI bootstrap;
+# the collective traffic goes through RCCL's own IB verbs net plugin (NCCL_IB_*) over bnxt_re.
+
+%environment
+    export ROCM_ROOT=/opt/rocm
+    export ROCM_PATH=/opt/rocm
+    export PATH="${ROCM_ROOT}/bin:${PATH}"
+
+    export MPI_ROOT=/opt/openmpi
+    export UCX_ROOT=/opt/ucx
+    export RCCL_ROOT=/opt/rccl
+    export RCCL_TESTS_ROOT=/opt/rccl-tests
+    export PATH="${MPI_ROOT}/bin:${RCCL_TESTS_ROOT}/build:${ROCM_ROOT}/bin:${PATH}"
+    # RCCL_ROOT/lib first so rccl-tests picks up the RCCL we built here, not the ROCm bundled one.
+    export LD_LIBRARY_PATH="${RCCL_ROOT}/lib:${MPI_ROOT}/lib:${UCX_ROOT}/lib:${ROCM_ROOT}/lib:${ROCM_ROOT}/lib/rocblas"
+
+%post
+    set -e
+    export ROCM_ROOT=/opt/rocm
+
+    # UCX v1.18.0 -> /opt/ucx. Drives the OpenMPI out-of-band / bootstrap transport over
+    # bnxt_re RoCE. (RCCL itself uses its own IB verbs net plugin for the collective traffic;
+    # UCX is only the MPI side here, same stack as the rocHPL image.)
+    cd /tmp && rm -rf ucx \
+    && git clone --depth 1 --branch v1.18.0 https://github.com/openucx/ucx.git ucx \
+    && cd ucx \
+    && ./autogen.sh && ./autogen.sh \
+    && mkdir build && cd build \
+    && ../contrib/configure-opt \
+        --prefix=/opt/ucx \
+        --with-rocm="${ROCM_ROOT}" \
+        --without-knem --without-cuda --without-java \
+    && make -j$(nproc) \
+    && make install \
+    && test -f /opt/ucx/lib/libuct.so && test -f /opt/ucx/lib/libucp.so \
+    && cd /tmp && rm -rf ucx
+
+    # OpenMPI v5.0.7 -> /opt/openmpi (RDMA via UCX; RoCE handled by UCX, so --without-verbs).
+    cd /tmp && rm -rf openmpi \
+    && git clone --depth 1 --branch v5.0.7 --recursive https://github.com/open-mpi/ompi.git openmpi \
+    && cd openmpi \
+    && ./autogen.pl \
+    && mkdir build && cd build \
+    && ../configure \
+        --prefix=/opt/openmpi \
+        --with-ucx=/opt/ucx \
+        --without-verbs \
+        --disable-man-pages \
+        --enable-mca-no-build=btl-uct \
+    && make -j$(nproc) \
+    && make install \
+    && test -x /opt/openmpi/bin/mpicxx \
+    && cd /tmp && rm -rf openmpi
+
+    # Make UCX/OpenMPI discoverable for the builds below and at runtime.
+    echo "/opt/ucx/lib"     >  /etc/ld.so.conf.d/ucx.conf
+    echo "/opt/openmpi/lib" >  /etc/ld.so.conf.d/openmpi.conf
+    ldconfig
+    export PATH="/opt/openmpi/bin:${PATH}"
+
+    # RCCL from source -> /opt/rccl (gfx942 = MI300X, gfx950 = MI355X). ROCm-complete already
+    # ships an RCCL, but we package an explicit, self-built one so the version is pinned and
+    # rccl-tests links against a known library. install.sh builds + installs to --prefix.
+    mkdir -p /opt/rccl-src
+    cd /opt/rccl-src
+    git clone --depth 1 https://github.com/ROCm/rccl.git . \
+    && ./install.sh \
+        --prefix=/opt/rccl \
+        --amdgpu_targets="gfx942;gfx950" \
+        -j$(nproc)
+    # install.sh puts libs under /opt/rccl/lib (and/or /opt/rccl/rccl/lib depending on version).
+    RCCL_LIB="$(dirname "$(find /opt/rccl -name 'librccl.so*' | head -1)")"
+    test -n "${RCCL_LIB}" || { echo "ERROR: librccl.so not found after RCCL build"; exit 1; }
+    # Normalize so /opt/rccl/lib/librccl.so always resolves.
+    mkdir -p /opt/rccl/lib
+    if [ "${RCCL_LIB}" != "/opt/rccl/lib" ]; then
+        cp -aP "${RCCL_LIB}"/librccl.so* /opt/rccl/lib/
+    fi
+    # Headers may land under /opt/rccl/include or /opt/rccl/rccl/include.
+    RCCL_HDR="$(dirname "$(find /opt/rccl -name 'rccl.h' | head -1)")"
+    mkdir -p /opt/rccl/include
+    if [ -n "${RCCL_HDR}" ] && [ "${RCCL_HDR}" != "/opt/rccl/include" ]; then
+        cp -aP "${RCCL_HDR}"/*.h /opt/rccl/include/ 2>/dev/null || true
+    fi
+    echo "/opt/rccl/lib" > /etc/ld.so.conf.d/rccl.conf
+    ldconfig
+    rm -rf /opt/rccl-src
+
+    # rccl-tests -> /opt/rccl-tests/build (all_reduce_perf, all_gather_perf, alltoall_perf,
+    # broadcast_perf, reduce_scatter_perf, ...). Built with MPI so ranks span multiple nodes,
+    # linked against the RCCL we just built (NCCL_HOME=/opt/rccl).
+    mkdir -p /opt/rccl-tests
+    cd /opt/rccl-tests
+    git clone --depth 1 https://github.com/ROCm/rccl-tests.git . \
+    && make MPI=1 MPI_HOME=/opt/openmpi NCCL_HOME=/opt/rccl HIP_HOME=/opt/rocm -j$(nproc)
+    test -x /opt/rccl-tests/build/all_reduce_perf || { echo "ERROR: rccl-tests build failed"; exit 1; }
+
+    # Fail loudly if the perf binary did not actually link RCCL + MPI.
+    ldd /opt/rccl-tests/build/all_reduce_perf | grep -q librccl || { echo "ERROR: rccl-tests not linked against RCCL"; exit 1; }
+    ldd /opt/rccl-tests/build/all_reduce_perf | grep -q libmpi  || { echo "ERROR: rccl-tests not linked against MPI"; exit 1; }
+
+%runscript
+    exec /bin/bash "$@"

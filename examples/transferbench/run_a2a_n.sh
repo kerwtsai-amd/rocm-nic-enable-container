@@ -3,6 +3,7 @@
 # Single-node, 8-GPU TransferBench a2a_n (all-to-all over nearest-NIC RDMA).
 #SBATCH -N 1
 #SBATCH --ntasks-per-node=1
+#SBATCH --partition=mi3008x
 #SBATCH --cpus-per-task=64
 #SBATCH --gres=gpu:8
 #SBATCH --mem=0
@@ -22,7 +23,18 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="${TB_REPO:-${SCRIPT_DIR}}"
+# REPO resolution (robust to both `./run_a2a_n.sh` and a direct `sbatch run_a2a_n.sh`):
+#   1. TB_REPO      — exported by our submit path, so job mode after our own sbatch is pinned.
+#   2. SLURM_SUBMIT_DIR — set when launched via `sbatch run_a2a_n.sh` directly; BASH_SOURCE then
+#                         points at the Slurm spool copy, not the checkout, so SCRIPT_DIR is wrong.
+#   3. SCRIPT_DIR   — normal submit-mode `./run_a2a_n.sh` invocation.
+if [[ -n "${TB_REPO:-}" ]]; then
+  REPO="${TB_REPO}"
+elif [[ -n "${SLURM_JOB_ID:-}" && -n "${SLURM_SUBMIT_DIR:-}" ]]; then
+  REPO="${SLURM_SUBMIT_DIR}"
+else
+  REPO="${SCRIPT_DIR}"
+fi
 SIF="${TB_SIF:-${REPO}/transferbench.sif}"
 
 PARTITION="${PARTITION:-mi3008x}"
