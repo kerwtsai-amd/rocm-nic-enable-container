@@ -1,9 +1,12 @@
 Bootstrap: localimage
-From: base.sif
+From: {{ BASE_IMAGE }}
 
-# TransferBench example, built ON TOP of the clean base.sif (ROCm + libbnxt_re).
-# `From: base.sif` is resolved relative to the build working directory — build from the repo
-# root (the Makefile does this):  make transferbench
+%arguments
+    BASE_IMAGE=base.sif
+
+# TransferBench example, built ON TOP of a clean base .sif (ROCm + libbnxt_re).
+# BASE_IMAGE is resolved relative to the build working directory — build from the repo root
+# (the Makefile does this):  make transferbench   /   make transferbench EXAMPLE_BASE=base-therock.sif
 #
 # TransferBench dlopen()s libibverbs at runtime (it does NOT link -libverbs at build time), so
 # its NIC/RDMA executor auto-enables whenever the base image's libbnxt_re provider is present.

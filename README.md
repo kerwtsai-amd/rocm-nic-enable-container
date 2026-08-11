@@ -39,17 +39,20 @@ to rebuild, and lets you pin/verify the provider version independently of the be
 > is a very different version from the driver running on the host, you can hit failures to open
 > the device, wrong/garbled RDMA behavior, degraded bandwidth, or crashes.
 >
-> **So build the container's provider to match the host version.** Also mind the `rdma-core`
-> generation (the soname: `rdmav57` for rdma-core 50+, which the 236.x line uses). See
+> **So build the container's provider to match the host version.** See
 > [Finding the host's current `libbnxt_re` version](#finding-the-hosts-current-libbnxt_re-version)
 > to discover the number, then build with `make base BNXT_VERSION=<x.y.z.w>`.
+>
+> The `-rdmav<N>` filename suffix, on the other hand, is *not* something you pick — see
+> [The `-rdmav<N>` suffix](#the--rdmavn-suffix).
 
 ## Repository layout
 
 | Path | Purpose |
 | --- | --- |
 | `base.def` | Clean base image: ROCm + `libbnxt_re` provider + rdma-core/ibverbs + build tooling. |
-| `Makefile` | `make base`, `make rochpl`, `make transferbench`, `make examples`, `make all`, `make clean`. |
+| `base-therock.def` | Template for the ROCm **7.14** bases — swappable `BASE_IMAGE` builds `base-therock.sif`, `base-vllm.sif` or `base-sglang.sif`. |
+| `Makefile` | `make base`, `make base-therock`, `make base-vllm`, `make base-sglang`, `make rochpl`, `make transferbench`, `make examples`, `make all`, `make clean`. |
 | `examples/transferbench/` | TransferBench built on `base.sif`; `a2a_n` all-to-all over nearest-NIC RDMA. |
 | `examples/rochpl/` | [rocHPL](https://github.com/ROCm/rocHPL) (HPL Linpack) built on `base.sif`; multi-node via MPI/PMIx. |
 | `examples/rccl-tests/` | [rccl-tests](https://github.com/ROCm/rccl-tests) collectives on `base.sif`; UCX+OpenMPI (same as rocHPL) + self-built RCCL. |
@@ -62,8 +65,9 @@ Large / non-redistributable artifacts are **not** committed (see `.gitignore`): 
 | Component | Version | Where | Notes |
 | --- | --- | --- | --- |
 | Base image | `rocm/dev-ubuntu-24.04:7.2-complete` | `base.def` | ROCm **7.2** on Ubuntu **24.04**. |
+| Base image (alt) | `rocm/dev-ubuntu-24.04:7.14.0-full`, or the ROCm 7.14 vLLM / SGLang images | `base-therock.def` `{{ BASE_IMAGE }}` | ROCm **7.14** on Ubuntu **24.04**; see [Base image variants](#base-image-variants). |
 | ROCm | **7.2** | base image | Includes HIP, rocBLAS, and a bundled RCCL. |
-| libbnxt_re (Broadcom RoCE provider) | **234.0.154.0** (default) | `base.def` `{{ BNXT_VERSION }}` | Override: `make base BNXT_VERSION=236.1.155.0`. 236.x → soname `rdmav57`. |
+| libbnxt_re (Broadcom RoCE provider) | **234.0.154.0** (default) | `base.def` `{{ BNXT_VERSION }}` | Override: `make base BNXT_VERSION=236.1.155.0`. Installs as `libbnxt_re-rdmav34.so`. |
 | GPU targets | `gfx942` (MI300X), `gfx950` (MI355X) | rccl-tests / transferbench defs | RCCL `--amdgpu_targets`, TransferBench `GPU_TARGETS`. |
 | UCX | **v1.18.0** (pinned) | `examples/rccl-tests/rccl-tests.def` | Same MPI/UCX stack as rocHPL. |
 | OpenMPI | **v5.0.7** (pinned) | `examples/rccl-tests/rccl-tests.def` | Built `--with-ucx`, `--without-verbs`. |
@@ -75,6 +79,78 @@ Large / non-redistributable artifacts are **not** committed (see `.gitignore`): 
 > Components marked "latest @ build time" are cloned with `--depth 1` from their default branch,
 > so the exact revision depends on when you build the image. Pin them by editing the
 > `git clone` line (add `--branch <tag>`) if you need reproducibility.
+
+## Base image variants
+
+The `libbnxt_re` / rdma-core layer is identical no matter which ROCm image it goes on top of, so
+`base-therock.def` is a **template**: `From: {{ BASE_IMAGE }}` with a `%arguments` default, and the
+Makefile swaps the image per target. One def, three images:
+
+| Target | Image built | Base image | Contents |
+| --- | --- | --- | --- |
+| `make base` | `base.sif` | `rocm/dev-ubuntu-24.04:7.2-complete` | ROCm **7.2** (separate `base.def`) |
+| `make base-therock` | `base-therock.sif` | `rocm/dev-ubuntu-24.04:7.14.0-full` | ROCm **7.14.0** only |
+| `make base-vllm` | `base-vllm.sif` | `rocm/vllm:rocm7.14.0_cdna_ubuntu24.04_py3.14_pytorch_2.11.0_vllm_0.23.0` | + PyTorch 2.11.0 + **vLLM 0.23.0** |
+| `make base-sglang` | `base-sglang.sif` | `rocm/sgl-dev:v0.5.13.post1-ubuntu24.04-py3.14-rocm7.14` | + **SGLang v0.5.13.post1** |
+
+Override any of them without editing the def, and check what you are about to build with
+`make help`:
+
+```bash
+make base-vllm                                          # -> base-vllm.sif
+make base-vllm VLLM_IMAGE=rocm/vllm:<other-tag>         # different vLLM build
+make base-sglang SGLANG_IMAGE=rocm/sgl-dev:<other-tag>
+make base-therock THEROCK_IMAGE=rocm/dev-ubuntu-24.04:latest
+```
+
+> The vLLM and SGLang bases are ~24–30 GB compressed. Budget **60 GB+** of scratch and point
+> `APPTAINER_TMPDIR` at a big filesystem — `/tmp` will almost certainly not do.
+
+Note the `-full` tag suffix on ROCm 7.14.0: the 7.2.x line used `-complete`.
+
+### How one def can span both ROCm layouts
+
+The only thing that really differs between these base images is **where ROCm lives**, and the
+newest images do *not* have `/opt/rocm`:
+
+| Base image | Ubuntu | ROCm location |
+| --- | --- | --- |
+| `rocm/dev-ubuntu-24.04:7.14.0-full` | 24.04 | apt packages in `/opt/rocm` |
+| `rocm/vllm:...py3.14_pytorch_2.11.0_vllm_0.23.0` | 24.04 | TheRock wheel: `.../site-packages/_rocm_sdk_devel` |
+| `rocm/sgl-dev:v0.5.13.post1-ubuntu24.04-py3.14-rocm7.14` | 24.04 | TheRock wheel, inside the `/opt/venv` virtualenv |
+| `rocm/vllm:rocm7.0.0_vllm_0.11.2_20251210` | 22.04 | `/opt/rocm` |
+| `rocm/sgl-dev:v0.5.17-rocm720-mi30x-20260810` | 22.04 | `/opt/rocm` |
+
+So `%post` resolves the root **once at build time** — preferring the base image's own
+`ROCM_PATH` (Apptainer applies the imported docker env during `%post`, so it is visible there),
+then `/opt/rocm`, then `rocm-sdk path --root` — and writes `/etc/rocm-bnxt.env`, which
+`%environment` sources. Two things this avoids:
+
+- **Never clobber `LD_LIBRARY_PATH`.** Apptainer sources the imported docker env from
+  `/.singularity.d/env/10-docker2singularity.sh` *before* your `%environment`
+  (`90-environment.sh`), so a plain `export LD_LIBRARY_PATH=/opt/rocm/lib` wipes the paths vLLM
+  and SGLang need and the image stops working. The generated file appends
+  (`${LD_LIBRARY_PATH:+:...}`) instead.
+- **Never shell out at container start.** Resolving via `rocm-sdk path --root` on every launch
+  would add a Python startup to every `apptainer exec`.
+
+Installing the provider into the system ibverbs directory is what takes effect because TheRock
+bundles no `libibverbs` of its own — its private `libnl` / `numactl` / `libdrm` / `elfutils` copies
+under `lib/rocm_sysdeps/` have **rewritten SONAMEs** and so do not shadow the system rdma-core
+stack.
+
+One more thing:
+
+- **The examples only stack on an `/opt/rocm` base.** They build UCX/OpenMPI/RCCL against
+  `/opt/rocm` explicitly, so use `base.sif` or `base-therock.sif` for those:
+
+```bash
+make rccl-tests EXAMPLE_BASE=base-therock.sif
+```
+
+The examples take the base as a build arg (`{{ BASE_IMAGE }}`, default `base.sif`), so
+`EXAMPLE_BASE=` picks which one they bootstrap from — and `make` will build that base first if it
+is missing.
 
 ## Prerequisites
 
@@ -145,18 +221,23 @@ module load apptainer          # if your site uses Lmod
 # 1) Clean base image (needs libbnxt_re-<BNXT_VERSION>.tar.gz next to base.def):
 make base                      # default BNXT_VERSION=234.0.154.0
 make base BNXT_VERSION=236.1.155.0
+make base-therock              # ROCm 7.14.0        -> base-therock.sif
+make base-vllm                 # ROCm 7.14 + vLLM   -> base-vllm.sif
+make base-sglang               # ROCm 7.14 + SGLang -> base-sglang.sif
 
-# 2) Example images (each depends on base.sif and rebuilds base if needed):
+# 2) Example images (each depends on the base .sif and rebuilds it if needed):
 make transferbench             # -> examples/transferbench/transferbench.sif
 make rochpl                    # -> examples/rochpl/rochpl.sif
+make rccl-tests EXAMPLE_BASE=base-therock.sif   # ... on the ROCm 7.14.0 base
 
-make examples                  # both examples
+make examples                  # every example
 make all                       # base + examples
 make clean                     # remove built *.sif
 ```
 
-ROCm "complete" images need a large scratch area (~15–25 GB+) during the base build. If
-`/tmp` is small, point the scratch dir at a big filesystem:
+ROCm "complete"/"full" images need a large scratch area (~15–25 GB+) during the base build, and
+the vLLM/SGLang bases need considerably more (~60 GB+). If `/tmp` is small, point the scratch dir
+at a big filesystem:
 
 ```bash
 make base APPTAINER_TMPDIR=/path/to/big/fs/apptainer-build
@@ -245,14 +326,35 @@ Pick the collective with `BENCH=` (`all_reduce_perf`, `all_gather_perf`, `alltoa
 
 ## Selecting the `libbnxt_re` version
 
-The version is parametrized in `base.def` via the `{{ BNXT_VERSION }}` Apptainer build arg,
-which the Makefile passes for you (default **`234.0.154.0`**; the 236.x line resolves to soname
-`rdmav57`, required for rdma-core 50+). To build a different version, place the matching
-`libbnxt_re-<x.y.z.w>.tar.gz` next to `base.def` and run:
+The version is parametrized in `base.def` via the `{{ BNXT_VERSION }}` Apptainer build arg, which
+the Makefile passes for you (default **`234.0.154.0`**). To build a different version, place the
+matching `libbnxt_re-<x.y.z.w>.tar.gz` next to `base.def` and run:
 
 ```bash
 make base BNXT_VERSION=<x.y.z.w>
 ```
+
+Pick the version to match the **host driver** (see
+[Important](#important-the-container-and-host-libbnxt_re-should-match)). What you additionally need
+from the tarball is a compat layer for the container's `rdma-core` generation: the source carries
+`src/rc-compat/v<N>/` headers and `configure` selects the one matching the installed libibverbs.
+`234.0.154.0` ships v14 through **v54**, which covers Ubuntu 22.04 (rdma-core 39 → `v39`) and
+Ubuntu 24.04 (rdma-core 50 → `v49`). A container with an `rdma-core` newer than the highest
+bundled generation is the case to watch for.
+
+### The `-rdmav<N>` suffix
+
+The installed filename is `libbnxt_re-rdmav34.so`, and that suffix is **not a knob** — it is
+libibverbs' provider ABI version, which `configure` reads out of
+`src/rc-compat/v<N>/driver.h` as `IBV_DEVICE_LIBRARY_EXTENSION` and passes to libtool as
+`-release`. Every generation from v34 onward (v34…v54, so every rdma-core in practical use today)
+defines it as `rdmav34`, which is why Ubuntu's own providers in
+`/usr/lib/x86_64-linux-gnu/libibverbs/` are all `lib*-rdmav34.so` on both 22.04 and 24.04. It
+cannot disagree with the libibverbs that will `dlopen()` it, because it is derived from it.
+
+> Earlier revisions of this README said the 236.x line resolves to `rdmav57` for rdma-core 50+.
+> That was wrong: `rdmav57` does not appear anywhere in the provider source, and 57 is an
+> `rdma-core` *release* number, not a provider ABI version.
 
 ## License
 

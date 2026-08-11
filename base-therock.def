@@ -1,0 +1,156 @@
+Bootstrap: docker
+From: {{ BASE_IMAGE }}
+
+%arguments
+    BASE_IMAGE=rocm/dev-ubuntu-24.04:7.14.0-full
+    BNXT_VERSION=234.0.154.0
+
+# Shared template for the TheRock-era (ROCm 7.14) base images. The Broadcom libbnxt_re userspace
+# RoCE provider + rdma-core/ibverbs + build tooling are identical across all of them, so the
+# Makefile builds one .sif per BASE_IMAGE from this single def:
+#
+#   make base-therock   -> base-therock.sif   rocm/dev-ubuntu-24.04:7.14.0-full  (ROCm only)
+#   make base-vllm      -> base-vllm.sif      rocm/vllm:...vllm_0.23.0           (+ vLLM)
+#   make base-sglang    -> base-sglang.sif    rocm/sgl-dev:...-rocm7.14          (+ SGLang)
+#
+# No workload of our own is baked in; examples (examples/*/*.def) bootstrap FROM a base .sif.
+# Note the examples build against /opt/rocm, so they only stack on base-therock.sif.
+#
+# The one thing that genuinely differs between these base images is *where ROCm lives*:
+# dev-ubuntu-24.04 installs it as apt packages into /opt/rocm, while the vLLM/SGLang images ship
+# it as TheRock python wheels under site-packages (/opt/python or the /opt/venv virtualenv). That
+# is resolved once at build time in %post rather than hardcoded here.
+
+%files
+    libbnxt_re-{{ BNXT_VERSION }}.tar.gz /root/
+
+%environment
+    export DEBIAN_FRONTEND=noninteractive
+    export TZ=UTC
+    # ROCM_ROOT / PATH / LD_LIBRARY_PATH, resolved for this BASE_IMAGE at build time. Sourced
+    # after the imported docker env (10-docker2singularity.sh), so it appends rather than
+    # replaces — clobbering LD_LIBRARY_PATH here would break the vLLM/SGLang installs.
+    [ -f /etc/rocm-bnxt.env ] && . /etc/rocm-bnxt.env
+
+%post
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    export TZ=UTC
+
+    # Locate ROCm. The base image's own ROCM_PATH is authoritative and is visible here because
+    # Apptainer applies the imported docker env during %post; fall back to the classic location,
+    # then to the wheel layout's own resolver.
+    if [ -n "${ROCM_PATH:-}" ] && [ -d "${ROCM_PATH}" ]; then
+        ROCM_ROOT="${ROCM_PATH}"
+    elif [ -d /opt/rocm/lib ]; then
+        ROCM_ROOT=/opt/rocm
+    elif ROCM_ROOT="$(rocm-sdk path --root 2>/dev/null)" && [ -n "${ROCM_ROOT}" ]; then
+        :
+    else
+        echo "ERROR: could not locate ROCm in base image {{ BASE_IMAGE }}"
+        exit 1
+    fi
+    echo "Using ROCM_ROOT=${ROCM_ROOT}"
+    {
+        echo "export ROCM_ROOT=${ROCM_ROOT}"
+        echo "export ROCM_PATH=${ROCM_ROOT}"
+        echo 'export PATH="${ROCM_ROOT}/bin:${PATH}"'
+        # rocm_sysdeps holds TheRock's private libnl/numactl/libdrm/elfutils copies (SONAMEs
+        # rewritten, so they do not shadow the system rdma-core stack).
+        echo 'export LD_LIBRARY_PATH="${ROCM_ROOT}/lib:${ROCM_ROOT}/lib/rocm_sysdeps/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"'
+    } > /etc/rocm-bnxt.env
+
+    apt-get update && \
+    apt-get install -y \
+        ca-certificates \
+        git \
+        cmake \
+        ninja-build \
+        pciutils \
+        infiniband-diags \
+        ibverbs-utils \
+        libibverbs-dev \
+        automake \
+        autoconf \
+        libtool \
+        m4 \
+        flex \
+        bison \
+        gcc \
+        g++ \
+        make \
+        ibacm \
+        rdmacm-utils \
+        mstflint \
+        rdma-core \
+        tar \
+        ibverbs-providers \
+        libibverbs1 \
+        librdmacm1 \
+        librdmacm-dev \
+        libnl-3-200 \
+        libnl-route-3-200 \
+        libnl-3-dev \
+        libnl-route-3-dev \
+        libnuma-dev \
+        curl \
+        wget \
+        build-essential \
+        pkg-config \
+        perl \
+        python3 \
+        util-linux \
+        libgomp1 \
+        libpmi2-0-dev \
+        libpmi2-0 \
+        libpmix-dev \
+        libpmix2t64 \
+        && rm -rf /var/lib/apt/lists/*
+
+    # Broadcom bnxt_re userspace provider ({{ BNXT_VERSION }}).
+    # Clean tree + tar flags: tarball may ship a dirty build tree (duplicate paths, foreign
+    # uid/gid). Without --no-same-owner, extraction can hit "Operation not permitted"; without
+    # rm -rf / --overwrite, retries or hardlink-heavy archives hit "File exists".
+    # Kept as separate statements, not one long && chain: set -e does not fire for a failure in
+    # the middle of an && list, which is how a broken provider install can slip through silently.
+    BNXT_TARBALL=/root/libbnxt_re-{{ BNXT_VERSION }}.tar.gz
+    BNXT_SRC=/tmp/libbnxt_re-{{ BNXT_VERSION }}
+    rm -rf "${BNXT_SRC}"
+    cd /tmp
+    tar --no-same-owner --no-same-permissions --overwrite -xzf "${BNXT_TARBALL}"
+    cd "${BNXT_SRC}"
+    sh autogen.sh
+    ./configure --prefix=/usr --sysconfdir=/etc
+    make -j$(nproc)
+    make install
+
+    # libibverbs only dlopen()s providers out of its own directory, so the built .so has to be
+    # placed there. --prefix=/usr makes libtool install into plain /usr/lib rather than the
+    # multiarch dir, so look in both. The -rdmav<N> suffix is libibverbs' provider ABI, which
+    # configure derives from the installed libibverbs, so it always agrees with the other providers
+    # in VERBS_DIR (rdmav34 for every rdma-core in practical use) — not something to pick.
+    VERBS_DIR=/usr/lib/x86_64-linux-gnu/libibverbs
+    rm -f "${VERBS_DIR}"/libbnxt_re-rdmav*.so*
+    BNXT_SO=""
+    for dir in /usr/lib/x86_64-linux-gnu /usr/lib; do
+        for cand in "${dir}"/libbnxt_re-rdmav*.so; do
+            if [ -e "${cand}" ]; then BNXT_SO="${cand}"; break 2; fi
+        done
+    done
+    if [ -z "${BNXT_SO}" ]; then
+        echo "ERROR: make install produced no libbnxt_re-rdmav*.so under /usr/lib"
+        exit 1
+    fi
+    cp -fL "${BNXT_SO}" "${VERBS_DIR}/$(basename "${BNXT_SO}")"
+    ls -la "${VERBS_DIR}"/libbnxt_re-rdmav*.so
+    ldconfig
+    cd /tmp && rm -rf "${BNXT_SRC}" "${BNXT_TARBALL}"
+
+    # Apptainer %post sandbox may lack /lib/x86_64-linux-gnu; UCX/ROCm linker expects it.
+    if [ ! -e /lib/x86_64-linux-gnu/libc.so.6 ] && [ -e /usr/lib/x86_64-linux-gnu/libc.so.6 ]; then
+        mkdir -p /lib
+        ln -sfn /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu
+    fi
+
+%runscript
+    exec /bin/bash "$@"

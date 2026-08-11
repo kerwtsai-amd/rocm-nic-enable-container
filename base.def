@@ -69,26 +69,44 @@ From: rocm/dev-ubuntu-24.04:7.2-complete
         libpmix2t64 \
         && rm -rf /var/lib/apt/lists/*
 
-    # Broadcom bnxt_re userspace provider ({{ BNXT_VERSION }}; 236.x → rdmav57 for rdma-core 50+).
+    # Broadcom bnxt_re userspace provider ({{ BNXT_VERSION }}).
     # Clean tree + tar flags: tarball may ship a dirty build tree (duplicate paths, foreign
     # uid/gid). Without --no-same-owner, extraction can hit "Operation not permitted"; without
     # rm -rf / --overwrite, retries or hardlink-heavy archives hit "File exists".
+    # Kept as separate statements, not one long && chain: set -e does not fire for a failure in
+    # the middle of an && list, which is how a broken provider install can slip through silently.
     BNXT_TARBALL=/root/libbnxt_re-{{ BNXT_VERSION }}.tar.gz
-    cd /tmp && rm -rf libbnxt_re-{{ BNXT_VERSION }} \
-    && tar --no-same-owner --no-same-permissions --overwrite -xzf "${BNXT_TARBALL}" \
-    && cd libbnxt_re-{{ BNXT_VERSION }} \
-    && sh autogen.sh \
-    && ./configure --prefix=/usr --sysconfdir=/etc \
-    && make -j$(nproc) \
-    && make install \
-    && VERBS_DIR=/usr/lib/x86_64-linux-gnu/libibverbs \
-    && LIB_DIR=/usr/lib/x86_64-linux-gnu \
-    && rm -f "${VERBS_DIR}"/libbnxt_re-rdmav*.so* \
-    && BNXT_SO="$(ls "${LIB_DIR}"/libbnxt_re-rdmav*.so | head -1)" \
-    && cp -fL "${BNXT_SO}" "${VERBS_DIR}/$(basename "${BNXT_SO}")" \
-    && ls -la "${VERBS_DIR}"/libbnxt_re-rdmav*.so \
-    && ldconfig \
-    && rm -rf /tmp/libbnxt_re-{{ BNXT_VERSION }} "${BNXT_TARBALL}"
+    BNXT_SRC=/tmp/libbnxt_re-{{ BNXT_VERSION }}
+    rm -rf "${BNXT_SRC}"
+    cd /tmp
+    tar --no-same-owner --no-same-permissions --overwrite -xzf "${BNXT_TARBALL}"
+    cd "${BNXT_SRC}"
+    sh autogen.sh
+    ./configure --prefix=/usr --sysconfdir=/etc
+    make -j$(nproc)
+    make install
+
+    # libibverbs only dlopen()s providers out of its own directory, so the built .so has to be
+    # placed there. --prefix=/usr makes libtool install into plain /usr/lib rather than the
+    # multiarch dir, so look in both. The -rdmav<N> suffix is libibverbs' provider ABI, which
+    # configure derives from the installed libibverbs, so it always agrees with the other providers
+    # in VERBS_DIR (rdmav34 for every rdma-core in practical use) — not something to pick.
+    VERBS_DIR=/usr/lib/x86_64-linux-gnu/libibverbs
+    rm -f "${VERBS_DIR}"/libbnxt_re-rdmav*.so*
+    BNXT_SO=""
+    for dir in /usr/lib/x86_64-linux-gnu /usr/lib; do
+        for cand in "${dir}"/libbnxt_re-rdmav*.so; do
+            if [ -e "${cand}" ]; then BNXT_SO="${cand}"; break 2; fi
+        done
+    done
+    if [ -z "${BNXT_SO}" ]; then
+        echo "ERROR: make install produced no libbnxt_re-rdmav*.so under /usr/lib"
+        exit 1
+    fi
+    cp -fL "${BNXT_SO}" "${VERBS_DIR}/$(basename "${BNXT_SO}")"
+    ls -la "${VERBS_DIR}"/libbnxt_re-rdmav*.so
+    ldconfig
+    cd /tmp && rm -rf "${BNXT_SRC}" "${BNXT_TARBALL}"
 
     # Apptainer %post sandbox may lack /lib/x86_64-linux-gnu; UCX/ROCm linker expects it.
     if [ ! -e /lib/x86_64-linux-gnu/libc.so.6 ] && [ -e /usr/lib/x86_64-linux-gnu/libc.so.6 ]; then

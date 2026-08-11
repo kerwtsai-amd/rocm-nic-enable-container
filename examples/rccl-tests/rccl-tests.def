@@ -1,9 +1,12 @@
 Bootstrap: localimage
-From: base.sif
+From: {{ BASE_IMAGE }}
 
-# rccl-tests example, built ON TOP of the clean base.sif (ROCm + libbnxt_re + rdma/ibverbs).
-# `From: base.sif` is resolved relative to the build working directory — build from the repo
-# root (the Makefile does this):  make rccl-tests
+%arguments
+    BASE_IMAGE=base.sif
+
+# rccl-tests example, built ON TOP of a clean base .sif (ROCm + libbnxt_re + rdma/ibverbs).
+# BASE_IMAGE is resolved relative to the build working directory — build from the repo root
+# (the Makefile does this):  make rccl-tests   /   make rccl-tests EXAMPLE_BASE=base-therock.sif
 #
 # Builds the SAME MPI/UCX stack as the rocHPL image: UCX v1.18.0 + OpenMPI v5.0.7, plus a
 # pinned self-built RCCL and rccl-tests linked against them. UCX carries only the MPI bootstrap;

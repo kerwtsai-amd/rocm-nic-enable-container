@@ -1,10 +1,12 @@
 Bootstrap: localimage
-From: base.sif
+From: {{ BASE_IMAGE }}
 
-# rocHPL (HPL Linpack) example, built ON TOP of the clean base.sif (ROCm + libbnxt_re).
-# `From: base.sif` is resolved relative to the build working directory — build from the repo
-# root (the Makefile does this):  make rochpl   (or: apptainer build examples/rochpl/rochpl.sif
-# examples/rochpl/rochpl.def  run from the repo root).
+%arguments
+    BASE_IMAGE=base.sif
+
+# rocHPL (HPL Linpack) example, built ON TOP of a clean base .sif (ROCm + libbnxt_re).
+# BASE_IMAGE is resolved relative to the build working directory — build from the repo root
+# (the Makefile does this):  make rochpl   /   make rochpl EXAMPLE_BASE=base-therock.sif
 #
 # rocHPL's install.sh builds and bundles its own OpenMPI + UCX under tpl/, linking against the
 # base image's rdma-core/ibverbs so multi-node runs use bnxt_re RoCE.

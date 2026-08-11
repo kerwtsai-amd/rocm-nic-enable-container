@@ -1,6 +1,9 @@
 # ROCm bnxt Container — build the clean base image, then example images on top of it.
 #
-#   make base            # build base.sif  (ROCm + libbnxt_re + rdma/ibverbs)
+#   make base            # build base.sif  (ROCm 7.2 + libbnxt_re + rdma/ibverbs)
+#   make base-therock    # build base-therock.sif  (same, on ROCm 7.14.0 "-full")
+#   make base-vllm       # build base-vllm.sif     (same, on the ROCm 7.14 vLLM image)
+#   make base-sglang     # build base-sglang.sif   (same, on the ROCm 7.14 SGLang image)
 #   make rochpl          # build examples/rochpl/rochpl.sif        (needs base.sif)
 #   make transferbench   # build examples/transferbench/transferbench.sif (needs base.sif)
 #   make examples        # build every example image
@@ -8,9 +11,11 @@
 #   make clean           # remove built *.sif images
 #
 # Notes
-#   * Example .def files use `Bootstrap: localimage` / `From: base.sif`; that path is resolved
-#     relative to the build working directory, so every target below builds from the repo root.
-#   * ROCm "complete" images need a large scratch area (~15-25 GB+). Override APPTAINER_TMPDIR
+#   * Example .def files use `Bootstrap: localimage` / `From: {{ BASE_IMAGE }}`; that path is
+#     resolved relative to the build working directory, so every target builds from the repo root.
+#     Pick the base with EXAMPLE_BASE=  (default base.sif; use base-therock.sif for ROCm 7.14.0).
+#   * ROCm "complete"/"full" images need a large scratch area (~15-25 GB+), and the vLLM/SGLang
+#     bases are far bigger (~24-30 GB compressed, so budget 60 GB+). Override APPTAINER_TMPDIR
 #     if /tmp is small:  make base APPTAINER_TMPDIR=/path/to/big/fs/apptainer-build
 
 APPTAINER        ?= apptainer
@@ -19,8 +24,23 @@ BNXT_TARBALL     := libbnxt_re-$(BNXT_VERSION).tar.gz
 APPTAINER_TMPDIR ?= /tmp/apptainer-build-$(USER)
 export APPTAINER_TMPDIR
 
+BASE_ARGS := --build-arg BNXT_VERSION=$(BNXT_VERSION) --force
+
 BASE_SIF := base.sif
 BASE_DEF := base.def
+
+# base-therock.def is a template: the same provider/rdma layer over a swappable BASE_IMAGE.
+THEROCK_DEF    := base-therock.def
+THEROCK_SIF    := base-therock.sif
+VLLM_SIF       := base-vllm.sif
+SGLANG_SIF     := base-sglang.sif
+THEROCK_IMAGE  ?= rocm/dev-ubuntu-24.04:7.14.0-full
+VLLM_IMAGE     ?= rocm/vllm:rocm7.14.0_cdna_ubuntu24.04_py3.14_pytorch_2.11.0_vllm_0.23.0
+SGLANG_IMAGE   ?= rocm/sgl-dev:v0.5.13.post1-ubuntu24.04-py3.14-rocm7.14
+
+# Which base image the example images bootstrap from. Override to stack the examples on the
+# TheRock base instead:  make rccl-tests EXAMPLE_BASE=base-therock.sif
+EXAMPLE_BASE ?= $(BASE_SIF)
 
 ROCHPL_SIF := examples/rochpl/rochpl.sif
 ROCHPL_DEF := examples/rochpl/rochpl.def
@@ -29,12 +49,18 @@ TB_DEF     := examples/transferbench/transferbench.def
 RCCL_SIF   := examples/rccl-tests/rccl-tests.sif
 RCCL_DEF   := examples/rccl-tests/rccl-tests.def
 
-.PHONY: all base examples rochpl transferbench rccl-tests clean help
+.PHONY: all base base-therock base-vllm base-sglang examples rochpl transferbench rccl-tests clean help
 
 help:
-	@echo "Targets: base | rochpl | transferbench | rccl-tests | examples | all | clean"
+	@echo "Targets: base | base-therock | base-vllm | base-sglang"
+	@echo "         rochpl | transferbench | rccl-tests | examples | all | clean"
 	@echo "  BNXT_VERSION=$(BNXT_VERSION)  (expects $(BNXT_TARBALL) next to base.def)"
+	@echo "  EXAMPLE_BASE=$(EXAMPLE_BASE)  (base image the examples bootstrap from)"
 	@echo "  APPTAINER_TMPDIR=$(APPTAINER_TMPDIR)"
+	@echo "  base-therock.def BASE_IMAGE per target:"
+	@echo "    base-therock  THEROCK_IMAGE=$(THEROCK_IMAGE)"
+	@echo "    base-vllm     VLLM_IMAGE=$(VLLM_IMAGE)"
+	@echo "    base-sglang   SGLANG_IMAGE=$(SGLANG_IMAGE)"
 
 all: base examples
 
@@ -43,6 +69,22 @@ base: $(BASE_SIF)
 $(BASE_SIF): $(BASE_DEF) $(BNXT_TARBALL)
 	@mkdir -p "$(APPTAINER_TMPDIR)"
 	$(APPTAINER) build --build-arg BNXT_VERSION=$(BNXT_VERSION) --force $(BASE_SIF) $(BASE_DEF)
+
+base-therock: $(THEROCK_SIF)
+base-vllm:    $(VLLM_SIF)
+base-sglang:  $(SGLANG_SIF)
+
+$(THEROCK_SIF): $(THEROCK_DEF) $(BNXT_TARBALL)
+	@mkdir -p "$(APPTAINER_TMPDIR)"
+	$(APPTAINER) build --build-arg BASE_IMAGE=$(THEROCK_IMAGE) $(BASE_ARGS) $@ $(THEROCK_DEF)
+
+$(VLLM_SIF): $(THEROCK_DEF) $(BNXT_TARBALL)
+	@mkdir -p "$(APPTAINER_TMPDIR)"
+	$(APPTAINER) build --build-arg BASE_IMAGE=$(VLLM_IMAGE) $(BASE_ARGS) $@ $(THEROCK_DEF)
+
+$(SGLANG_SIF): $(THEROCK_DEF) $(BNXT_TARBALL)
+	@mkdir -p "$(APPTAINER_TMPDIR)"
+	$(APPTAINER) build --build-arg BASE_IMAGE=$(SGLANG_IMAGE) $(BASE_ARGS) $@ $(THEROCK_DEF)
 
 $(BNXT_TARBALL):
 	@echo "ERROR: $(BNXT_TARBALL) not found next to base.def."; \
@@ -54,21 +96,21 @@ examples: rochpl transferbench rccl-tests
 
 rochpl: $(ROCHPL_SIF)
 
-$(ROCHPL_SIF): $(ROCHPL_DEF) $(BASE_SIF)
+$(ROCHPL_SIF): $(ROCHPL_DEF) $(EXAMPLE_BASE)
 	@mkdir -p "$(APPTAINER_TMPDIR)"
-	$(APPTAINER) build --force $(ROCHPL_SIF) $(ROCHPL_DEF)
+	$(APPTAINER) build --build-arg BASE_IMAGE=$(EXAMPLE_BASE) --force $(ROCHPL_SIF) $(ROCHPL_DEF)
 
 transferbench: $(TB_SIF)
 
-$(TB_SIF): $(TB_DEF) $(BASE_SIF)
+$(TB_SIF): $(TB_DEF) $(EXAMPLE_BASE)
 	@mkdir -p "$(APPTAINER_TMPDIR)"
-	$(APPTAINER) build --force $(TB_SIF) $(TB_DEF)
+	$(APPTAINER) build --build-arg BASE_IMAGE=$(EXAMPLE_BASE) --force $(TB_SIF) $(TB_DEF)
 
 rccl-tests: $(RCCL_SIF)
 
-$(RCCL_SIF): $(RCCL_DEF) $(BASE_SIF)
+$(RCCL_SIF): $(RCCL_DEF) $(EXAMPLE_BASE)
 	@mkdir -p "$(APPTAINER_TMPDIR)"
-	$(APPTAINER) build --force $(RCCL_SIF) $(RCCL_DEF)
+	$(APPTAINER) build --build-arg BASE_IMAGE=$(EXAMPLE_BASE) --force $(RCCL_SIF) $(RCCL_DEF)
 
 clean:
-	rm -f $(BASE_SIF) $(ROCHPL_SIF) $(TB_SIF) $(RCCL_SIF)
+	rm -f $(BASE_SIF) $(THEROCK_SIF) $(VLLM_SIF) $(SGLANG_SIF) $(ROCHPL_SIF) $(TB_SIF) $(RCCL_SIF)
