@@ -26,6 +26,25 @@ Instinct **MI300X / MI355X** nodes.
 Large / non-redistributable artifacts are **not** committed (see `.gitignore`): the built
 `*.sif` images and the Broadcom `libbnxt_re-*.tar.gz` provider source.
 
+## Component versions
+
+| Component | Version | Where | Notes |
+| --- | --- | --- | --- |
+| Base image | `rocm/dev-ubuntu-24.04:7.2-complete` | `base.def` | ROCm **7.2** on Ubuntu **24.04**. |
+| ROCm | **7.2** | base image | Includes HIP, rocBLAS, and a bundled RCCL. |
+| libbnxt_re (Broadcom RoCE provider) | **234.0.154.0** (default) | `base.def` `{{ BNXT_VERSION }}` | Override: `make base BNXT_VERSION=236.1.155.0`. 236.x → soname `rdmav57`. |
+| GPU targets | `gfx942` (MI300X), `gfx950` (MI355X) | rccl-tests / transferbench defs | RCCL `--amdgpu_targets`, TransferBench `GPU_TARGETS`. |
+| UCX | **v1.18.0** (pinned) | `examples/rccl-tests/rccl-tests.def` | Same MPI/UCX stack as rocHPL. |
+| OpenMPI | **v5.0.7** (pinned) | `examples/rccl-tests/rccl-tests.def` | Built `--with-ucx`, `--without-verbs`. |
+| RCCL | latest `ROCm/rccl` @ build time | `examples/rccl-tests/rccl-tests.def` | `--depth 1` clone (not pinned); self-built to pin the linked lib. |
+| rccl-tests | latest `ROCm/rccl-tests` @ build time | `examples/rccl-tests/rccl-tests.def` | `--depth 1` clone (not pinned). |
+| TransferBench | latest `ROCm/TransferBench` @ build time | `examples/transferbench/transferbench.def` | `--depth 1` clone (not pinned). |
+| rocHPL | latest [`ROCm/rocHPL`](https://github.com/ROCm/rocHPL.git) @ build time | `examples/rochpl/rochpl.def` | `--depth 1` clone; bundles its own OpenMPI **v5.0.7** + UCX **v1.18.0** under `tpl/`. |
+
+> Components marked "latest @ build time" are cloned with `--depth 1` from their default branch,
+> so the exact revision depends on when you build the image. Pin them by editing the
+> `git clone` line (add `--branch <tag>`) if you need reproducibility.
+
 ## Prerequisites
 
 - An Apptainer/Singularity install (`apptainer` on `$PATH`) and GNU `make`.

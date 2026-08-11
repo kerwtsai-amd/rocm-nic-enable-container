@@ -22,7 +22,7 @@ From: base.sif
 
     mkdir -p /opt/rochpl-src
     cd /opt/rochpl-src
-    git clone --depth 1 --branch replace-rocm-smi-with-amd-smi https://github.com/KerwinTsaiii/rocHPL.git . \
+    git clone --depth 1 https://github.com/ROCm/rocHPL.git . \
     && chmod +x install.sh \
     && ./install.sh \
         --with-rocm="${ROCM_ROOT}" \
