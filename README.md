@@ -12,35 +12,6 @@ Two vendors are supported, together or separately:
 The base images carry no workload; benchmarks live under `examples/`, each bootstrapping from a base
 `.sif`. Built and tested on AMD Instinct **MI300X / MI355X**.
 
-## Why this container
-
-libibverbs `dlopen()`s a per-vendor userspace provider to talk to the kernel RDMA driver. A stock
-ROCm image on Ubuntu 24.04 ships rdma-core 50's `ibverbs-providers`, which carries no `ionic`
-provider at all — that only landed upstream in rdma-core 59 — and an inbox `bnxt_re` one that is
-the upstream build, not the vendor build a host running Broadcom's out-of-tree driver expects. So
-inside an unmodified container `ibv_devinfo` / `rdma link` expose no usable device, and RCCL/UCX
-either fall back to slow TCP sockets or fail outright. This definition puts the vendor provider(s)
-into the container's provider directory (`/usr/lib/x86_64-linux-gnu/libibverbs/`) once — AMD's
-prebuilt `libionic1` package, Broadcom's `libbnxt_re` compiled from source, either one displacing an
-inbox copy to `*.inbox` — so each example only has to add its workload.
-
-Both providers can live in the same image — libibverbs loads one per device, and the two have no
-files in common — so a single base `.sif` can run on either fabric. That is why the NIC is *not* a
-dimension of the image name: only the ROCm base image is.
-
-> **The container's provider must match the host's kernel driver.** The two are a matched pair
-> sharing a private ABI (doorbell layout, WQE/CQE formats, uverbs commands), released together under
-> one version number. When the uverbs ABI itself disagrees, libibverbs rejects every device up front
-> —
->
-> ```
-> libibverbs: Warning: Driver ionic does not support the kernel ABI of 4 (supports 1 to 1) for device /sys/class/infiniband/ionic_0
-> ```
->
-> — and the NIC is simply absent from `ibv_devinfo`, so the workload fails later and somewhere else.
-> A subtler mismatch gives garbled RDMA, degraded bandwidth or crashes. See
-> [Matching the host driver version](#matching-the-host-driver-version).
-
 ## Prerequisites
 
 - `apptainer` on `$PATH`, GNU `make`, and `curl` + `python3` (for fetching libionic).
@@ -183,42 +154,34 @@ apptainer exec base.sif bash -lc 'echo $ROCM_NIC_PROVIDERS / $ROCM_NIC_IONIC_BUN
 # libionic-54.0-197-1 libbnxt_re-234.0.154.0 / 1.117.5-a-147
 ```
 
-## Notes
+## Why this container
 
-- **`-rdmav34` is derived, not chosen.** The suffix is libibverbs' provider ABI version, which
-  `configure` reads from the vendor tarball's compatibility layer (`src/rc-compat/v<N>/driver.h` for
-  bnxt, `compat/v<N>/` for ionic) as `IBV_DEVICE_LIBRARY_EXTENSION`. Every generation from v34 to
-  v54 defines it as `rdmav34`, which is why Ubuntu's own providers are `lib*-rdmav34.so` on both
-  22.04 and 24.04. What each tarball *does* need is a compat generation for the container's
-  `rdma-core`: bnxt `234.0.154.0` ships v14–v54 and libionic ships v17–v62, both covering Ubuntu
-  22.04 (rdma-core 39) and 24.04 (rdma-core 50).
-- **A source build picks that generation by grepping the installed headers**, and both vendors
-  consult `infiniband/{mad,umad}.h` to separate the newest generations from the rest. Those headers
-  come from `libibmad-dev` / `libibumad-dev`, which are *not* pulled in by `libibverbs-dev` — and
-  when they are missing the grep just returns nothing, so the build silently selects a different
-  generation with no warning (libionic on rdma-core 50: `v54` instead of the correct `v45`). Both
-  packages are therefore in `base.def`'s apt list, and the ionic source build hard-fails if `mad.h`
-  is still absent. Taking ionic prebuilt sidesteps the question entirely.
-- **A base image may already ship a provider.** `rocm/infera:vllm-v0.1.1` carries AMD's libionic
-  `54.0-187`, for instance. `base.def` moves any such file to `*.inbox` rather than deleting it, so
-  `ls /usr/lib/x86_64-linux-gnu/libibverbs/` shows what was displaced. Use `PROVIDERS=none` to keep
-  the image's own set untouched.
-- **ROCm is not always in `/opt/rocm`.** The vLLM/SGLang images ship it as TheRock python wheels
-  under site-packages instead. `base.def` resolves the root once in `%post` — the image's own
-  `ROCM_PATH`, then `/opt/rocm`, then `rocm-sdk path --root` — into `/etc/rocm-nic.env`, and
-  *appends* to `LD_LIBRARY_PATH`; assigning it would wipe the paths those installs need, since
-  `%environment` is sourced after the imported docker env.
-- **NIC selection is rail-optimized:** each GPU uses its closest NIC. Check the device names with
-  `rdma link` and adjust the mapping if they differ (`run/gpu_affinity_wrapper.sh` for rocHPL,
-  `CLOSEST_NIC=` for TransferBench, `run/mooncake_topo.py` for Infera). On the Broadcom fabric
-  `bnxt_re4/7` are storage NICs and belong in none of those mappings — a framework that
-  auto-discovers NICs will happily pick one, so pin the choice rather than leaving it to the
-  default.
-- **rocHPL multi-node needs PMIx** (`SRUN_MPI=pmix`); `--mpi=pmi2` alone yields singleton ranks.
-  Force `OMPI_MCA_pml=ucx`, keep `OMPI_MCA_btl=self,vader`, and let UCX pick `bnxt_re` rather than
-  forcing ethernet with `UCX_NET_DEVICES=ens...`.
-- `apptainer exec --rocm` injects the host GPU stack; the launchers bind `/usr/share/libdrm` to
-  silence `amdgpu.ids` warnings when the host provides it.
+libibverbs `dlopen()`s a per-vendor userspace provider to talk to the kernel RDMA driver. A stock
+ROCm image on Ubuntu 24.04 ships rdma-core 50's `ibverbs-providers`, which carries no `ionic`
+provider at all — that only landed upstream in rdma-core 59 — and an inbox `bnxt_re` one that is
+the upstream build, not the vendor build a host running Broadcom's out-of-tree driver expects. So
+inside an unmodified container `ibv_devinfo` / `rdma link` expose no usable device, and RCCL/UCX
+either fall back to slow TCP sockets or fail outright. This definition puts the vendor provider(s)
+into the container's provider directory (`/usr/lib/x86_64-linux-gnu/libibverbs/`) once — AMD's
+prebuilt `libionic1` package, Broadcom's `libbnxt_re` compiled from source, either one displacing an
+inbox copy to `*.inbox` — so each example only has to add its workload.
+
+Both providers can live in the same image — libibverbs loads one per device, and the two have no
+files in common — so a single base `.sif` can run on either fabric. That is why the NIC is *not* a
+dimension of the image name: only the ROCm base image is.
+
+> **The container's provider must match the host's kernel driver.** The two are a matched pair
+> sharing a private ABI (doorbell layout, WQE/CQE formats, uverbs commands), released together under
+> one version number. When the uverbs ABI itself disagrees, libibverbs rejects every device up front
+> —
+>
+> ```
+> libibverbs: Warning: Driver ionic does not support the kernel ABI of 4 (supports 1 to 1) for device /sys/class/infiniband/ionic_0
+> ```
+>
+> — and the NIC is simply absent from `ibv_devinfo`, so the workload fails later and somewhere else.
+> A subtler mismatch gives garbled RDMA, degraded bandwidth or crashes. See
+> [Matching the host driver version](#matching-the-host-driver-version).
 
 ## License
 

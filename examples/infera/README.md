@@ -18,6 +18,7 @@ VRAM, so the container needs the Broadcom userspace provider that `infera.sif` a
 | File | Purpose |
 | --- | --- |
 | `run_apptainer.sh` | Slurm launcher; submits itself, brings up etcd → router → workers, smoke-tests the endpoint, verifies the KV transport, tears down. |
+| `run/qwen235b_pd.sh` | Preset: the 1P1D Qwen3-235B stack with tool calling, as a file rather than eight env vars (see [Presets](#presets)). |
 | `run/bench_client.sh` | Attaches to a stack that is already up and runs `vllm bench serve` against it (see [Benchmark](#benchmark)). |
 | `run/mooncake_topo.py` | Emits a rail-optimized `MC_CUSTOM_TOPO_JSON` so KV registers on each GPU's closest compute rail (see [Fabric notes](#fabric-notes)). |
 | `infera.sif` | The engine image: `rocm/infera:vllm-v0.1.1` + the repo's RDMA provider layer. Not committed. |
@@ -58,10 +59,11 @@ MODE=pd ./run_apptainer.sh               # 2 nodes, prefill|decode over RoCE, on
 WORKERS=8 PARTITION=mi3008x GPUS=8 ./run_apptainer.sh    # a full node of mixed workers
 MODEL=Qwen/Qwen3-8B TP=2 ./run_apptainer.sh
 
-# 2 nodes × 8 MI300X, TP8 prefill | TP8 decode, a 235B MoE from local weights
-MODE=pd TP=8 MODEL=$WORK/models/Qwen3-235B-A22B-Instruct-2507 \
-  READY_TIMEOUT=2400 TIME=2:00:00 KEEP_ALIVE=1800 ./run_apptainer.sh
 KEEP_ALIVE=900 ./run_apptainer.sh        # hold the endpoint open 15 min, to curl or benchmark
+
+# 2 nodes × 8 MI300X, TP8 prefill | TP8 decode, a 235B MoE from local weights, tool calls on
+./run/qwen235b_pd.sh                     # see Presets -- one file instead of eight env vars
+KEEP_ALIVE=3600 ./run/qwen235b_pd.sh     # its defaults still take a caller's override
 ```
 
 The launcher creates a timestamped run folder and submits itself; a direct
@@ -105,11 +107,10 @@ Bind all of `$WORK`, not just the destination: xet stages chunks through a cache
 `$HF_HOME`, so if that path falls outside the bind the download dies a few gigabytes in with
 `OSError: Read-only file system`.
 
-Budget the time. The 438 GiB pull above held ~85 MiB/s sustained from the login node, about 90
-minutes — the limit is the cluster's egress path, not the client, so `--max-workers` and
-`HF_XET_HIGH_PERFORMANCE=1` change little. Watch it with `du -sh`, and note that in-flight files
-are preallocated under `<local-dir>/.cache/huggingface/download`, so short samples read far faster
-than the real rate.
+Budget the time: for a model this size think hours, not minutes. The limit is the cluster's
+egress path rather than the client, so `--max-workers` and `HF_XET_HIGH_PERFORMANCE=1` change
+little. Watch it with `du -sh`, and note that in-flight files are preallocated under
+`<local-dir>/.cache/huggingface/download`, so short samples read far faster than the real rate.
 
 Weight loading is the long pole for a large model — hundreds of GB off shared storage into eight GPUs —
 so give the job room: `READY_TIMEOUT=2400 TIME=2:00:00`.
@@ -130,17 +131,44 @@ so give the job room: `READY_TIMEOUT=2400 TIME=2:00:00`.
 | `KEEP_ALIVE` | `0` | Seconds to hold the endpoint open after the smoke test — the window [`run/bench_client.sh`](#benchmark) works in. |
 | `MAX_TOKENS` | `64` | `max_tokens` for the smoke-test completions. |
 | `MAX_NUM_SEQS` | `64` | Decode-side batch ceiling in `MODE=pd`. Also a benchmark ceiling: asking for more concurrency than this only lengthens the queue. |
-| `ENGINE_ARGS` | *(empty)* | Extra flags appended to every engine worker, e.g. `--enable-expert-parallel --max-model-len 32768`. |
+| `ENGINE_ARGS` | *(empty)* | Extra flags appended to every engine worker, e.g. `--enable-expert-parallel --max-model-len 32768`. Also how the tool-calling flags get in (see [Tool calling](#tool-calling)). |
 | `TIME` | `1:00:00` | Slurm wall time. |
 | `PORT_BASE` | `20000 + jobid % 10000` | First port of the block the stack uses (etcd, router, workers, Mooncake bootstrap). |
 | `INFERA_KV_RAILS` | validated 8-rail map | GPU→NIC mapping for `MODE=pd`, in physical GPU order. |
 | `INFERA_SIF` / `ETCD_SIF` | this dir | Override image paths. `INFERA_SIF` may point at a stock `apptainer pull docker://rocm/infera:…` image; only `MODE=pd` needs the RDMA provider layer. |
 
+### Presets
+
+A configuration worth returning to does not belong in your shell history. `run_apptainer.sh`
+stays the generic launcher — every knob above, no opinions — and a preset under `run/` is a
+dozen lines that pin the ones a particular stack needs and `exec` it:
+
+```bash
+: "${MODEL:=${WORK:-${HOME}}/models/Qwen3-235B-A22B-Instruct-2507}"
+: "${ENGINE_ARGS:=--enable-auto-tool-choice --tool-call-parser hermes}"
+# ... one commented default per knob ...
+export MODEL ENGINE_ARGS MAX_NUM_SEQS READY_TIMEOUT TIME KEEP_ALIVE
+exec env MODE=pd TP=8 "${SCRIPT_DIR}/../run_apptainer.sh"
+```
+
+`run/qwen235b_pd.sh` is the 1P1D 235B stack, tool calling included; it is the one to edit when
+that configuration changes, and the one to copy for a different model. Two details make the
+pattern work. `MODE` and `TP` are set on the `exec env` line because they define the preset,
+while everything else is a `: "${VAR:=…}"` default, so `KEEP_ALIVE=3600 ./run/qwen235b_pd.sh`
+still wins for one run. And it has to be `exec`, not a subshell: the launcher re-submits itself
+with `sbatch "$0"`, so it must be the process Slurm sees rather than the wrapper.
+
+`ENGINE_ARGS` rides along on `sbatch --export=ALL` rather than the explicit `--export` list —
+its value contains spaces and commas, which that list would parse as separators — so a preset
+has to `export` it, which is why the exports are spelled out above.
+
+Anything a preset cannot express is a missing knob in the launcher, not a reason to fork it.
+
 ## Benchmark
 
 Benchmarking is a **client**, not a job. The launcher's smoke test only proves the stack answers;
 throughput and latency numbers come from `vllm bench serve`, and the only expensive part of
-getting them is what happens *before* the first request — a queue wait, then ~5 minutes of weight
+getting them is what happens *before* the first request — a queue wait, then minutes of weight
 load and `torch.compile`. Paying that per data point makes tuning miserable, so hold the stack
 open once and hit it as often as you like:
 
@@ -176,17 +204,94 @@ option wins, overrides these defaults:
 Each run appends to the stack's run folder and prints the line worth keeping:
 
 ```
-mixed  concurrency=32  requests=128/128  isl~1024 osl~128  2.5s
-  output tok/s 6508.76   req/s 50.85   total tok/s 58578.82
-  TTFT ms   mean 127.40   p50 128.50   p99 241.36
-  ITL  ms   mean 3.87   p50 3.43   p99 10.05
+<label>  concurrency=32  requests=128/128  isl~1024 osl~128  <duration>
+  output tok/s <…>   req/s <…>   total tok/s <…>
+  TTFT ms   mean <…>   p50 <…>   p99 <…>
+  ITL  ms   mean <…>   p50 <…>   p99 <…>
 ```
 
-Sizing: a run is `num_prompts / (concurrency × req/s per stream)` plus ~20 s of client startup
-(tokenizer load). The examples above take 25–50 s each, so a 30-minute `KEEP_ALIVE` is room for
-a real sweep. If a client on the login node ever becomes the bottleneck — a tiny model at very
-high concurrency — put the same call inside the allocation with
+Sizing: a run is `num_prompts / (concurrency × req/s per stream)` plus the client's own startup,
+which is a tokenizer load. The examples above are short enough that a 30-minute `KEEP_ALIVE`
+holds a real sweep. If a client on the login node ever becomes the bottleneck — a tiny model at
+very high concurrency — put the same call inside the allocation with
 `srun --overlap --jobid=<jobid> -w <node0>`.
+
+### Agentic traffic
+
+The defaults describe chat: an input and an output of the same order of magnitude, every prompt
+unique. An agent step is neither. It carries a system prompt, a dozen-plus tool schemas, a
+growing transcript and whatever the last tool returned — 8k to 100k input tokens — and answers
+with one tool call, a couple of hundred. And because the loop resends the whole conversation
+each step, almost all of those input tokens were already prefilled one step earlier. Measuring
+that with `--dataset-name random` prices every request as a cache miss:
+
+```bash
+# few sessions, many turns each: prefix is the transcript, suffix the new tool result
+./run/bench_client.sh --dataset-name prefix_repetition \
+  --prefix-repetition-prefix-len 8192 --prefix-repetition-suffix-len 512 \
+  --prefix-repetition-num-prefixes 6 --prefix-repetition-output-len 128 \
+  --num-prompts 48 --max-concurrency 8 --num-warmups 0 --label agentic-warm
+
+# same tokens, no reuse at all -- the lower bound the random dataset would have given you
+./run/bench_client.sh --dataset-name prefix_repetition \
+  --prefix-repetition-prefix-len 8192 --prefix-repetition-suffix-len 512 \
+  --prefix-repetition-num-prefixes 48 --prefix-repetition-output-len 128 \
+  --num-prompts 48 --max-concurrency 8 --num-warmups 0 --label agentic-cold
+```
+
+`num_prompts / num_prefixes` is the turn depth, so the first run is six sessions of eight turns
+and the second is forty-eight sessions of one. `--num-warmups 0` matters in both: a warmup would
+prefill the prefixes before the clock starts and turn even the cold run warm.
+
+Real traffic sits between them, so quote both. Two more knobs are worth reaching for. The longer
+the prefix, the more sharply TTFT splits in two — each session's first turn pays a full prefill
+while every later turn is nearly free — so read the percentiles and distrust any mean over them.
+And `--request-rate 2 --burstiness 0.3` replaces closed-loop saturation with the bursty arrivals
+that parallel subagents actually produce, which is the only setting where
+`--goodput ttft:1000 e2el:5000` means anything.
+
+### Tool calling
+
+Tool schemas reach the prompt whether or not the engine can parse a call back out: the router
+forwards `tools` and the chat template renders them, so a dozen ordinary function definitions
+dwarf the user's own message and the prompt is mostly schema. The prefill cost of carrying tools
+is therefore already measurable on a stack started the usual way. What is not is
+`tool_choice: "auto"`, which every real agent client sends and which the engine rejects outright:
+
+```
+"auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set
+```
+
+Both flags, together, on `ENGINE_ARGS` — as in the 235B example under [Run](#run). They are
+frontend arguments rather than engine ones, but `infera.engine.vllm` only claims its own options
+and forwards the rest to the `vllm serve` it spawns, so nothing else has to change:
+
+```bash
+ENGINE_ARGS="--enable-auto-tool-choice --tool-call-parser hermes"
+```
+
+The parser has to match what the model emits, so it is deliberately not a launcher default —
+`hermes` would break the moment the model changes. Qwen3's own chat template asks for
+`<tool_call>\n{"name": …, "arguments": …}\n</tool_call>`, which is the Hermes dialect;
+`qwen3_coder` and `qwen3_xml` parse Qwen3-**Coder**'s `<function=…>` XML instead and will find
+nothing in this model's output.
+
+With that in place, `vllm bench serve` can replay real function-calling traffic from
+[BFCL](https://huggingface.co/datasets/gorilla-llm/Berkeley-Function-Calling-Leaderboard) —
+tool schemas translated to OpenAI format and attached per request, so the prompt shape is the
+production one rather than synthetic tokens:
+
+```bash
+BENCH_IGNORE_EOS=0 BENCH_BACKEND=openai-chat BENCH_ENDPOINT=/v1/chat/completions \
+./run/bench_client.sh --dataset-name hf \
+  --dataset-path gorilla-llm/Berkeley-Function-Calling-Leaderboard \
+  --bfcl-categories simple,live_simple,multiple \
+  --num-prompts 128 --max-concurrency 16 --label bfcl-tools
+```
+
+`BENCH_IGNORE_EOS=0` is load-bearing here and the one default worth dropping for this dataset:
+finishing a tool call *is* the natural stop, and `--ignore-eos` would make the model ramble past
+it, replacing the short output an agent step really has with a padded one.
 
 ## Fabric notes
 
