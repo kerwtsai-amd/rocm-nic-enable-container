@@ -246,12 +246,17 @@ if [[ "${APPTAINER_ROCM:-1}" == "1" ]]; then GPU_ARGS=( --rocm ); fi
 # base-therock.def repairs this at build time; repeated here so INFERA_SIF can also point at a
 # stock `apptainer pull docker://rocm/infera:...` image.
 #
-# The compile caches are per step, not shared. Two engines compiling the same kernels into one
-# directory on shared storage race: the writer's rename is not atomic as seen from another client, and
-# the reader picks up a half-written object --
-#   InductorError: Failed to run autotuning code block: Failed to open kernel image ...hsaco
-# which killed the decode worker while prefill compiled the same graph. Recompiling per worker
-# costs ~20s; sharing costs a failed run. HF_HOME stays shared -- huggingface_hub locks properly.
+# The Triton and Inductor caches must stay on node-local disk. They are written by every rank of
+# a worker at once, and on shared storage a rename is not atomic as seen from another reader, so one rank
+# picks up a half-written kernel object and takes the engine down:
+#   InductorError: Failed to run autotuning code block:
+#     [Errno 2] No such file or directory: '.../triton_poi_fused_1.hsaco'
+# The surviving ranks then wait on it forever ("No available shared memory broadcast block found").
+# This is not something per-step directories fix -- at TP=8 the eight ranks of one worker race
+# each other. /tmp here is a node-local array, so renames are atomic; the job id and step
+# name keep concurrent runs apart. vLLM's own cache root can stay on the shared filesystem
+# because vLLM gives each rank its own subdirectory under it (rank_<n>_<dp>), and HF_HOME is
+# shared safely too -- huggingface_hub locks properly.
 common_env() { # <step-name>
   cat <<EOF
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
@@ -260,8 +265,8 @@ export PYTHONNOUSERSITE=1
 export HF_HOME='${HF_HOME}'
 export HF_HUB_DISABLE_PROGRESS_BARS=1
 export VLLM_CACHE_ROOT='${CACHE_DIR}/$1/vllm'
-export TRITON_CACHE_DIR='${CACHE_DIR}/$1/triton'
-export TORCHINDUCTOR_CACHE_DIR='${CACHE_DIR}/$1/inductor'
+export TRITON_CACHE_DIR='/tmp/infera-${SLURM_JOB_ID}/$1/triton'
+export TORCHINDUCTOR_CACHE_DIR='/tmp/infera-${SLURM_JOB_ID}/$1/inductor'
 export PYTHONUNBUFFERED=1
 EOF
 }
@@ -327,6 +332,26 @@ report_dead_step() {
   tail -n 15 "${LOG_DIR}/${DEAD_STEP}.log" >&2 || true
 }
 
+# A worker whose engine dies is not the same as a step that exits. When one rank of a
+# tensor-parallel worker fails, the others sit in a shared-memory barrier waiting for it, so the
+# srun step stays alive and every PID still looks healthy -- the whole READY_TIMEOUT then burns
+# in silence. These markers are unrecoverable, so treat them as the step being gone.
+# Strings vLLM actually emits (v1/executor/multiproc_executor.py, v1/engine/core.py). Kept
+# literal and narrow: a fuzzy match like "out of memory" also fires on the benign OOM retries
+# hipblaslt logs while autotuning, and aborting a healthy run is worse than waiting for one.
+FATAL_MARKERS='InductorError|died unexpectedly|WorkerProc failed|WorkerProc initialization failed|EngineCore failed to start|Executor failed\.|torch\.OutOfMemoryError'
+worker_fatal() {
+  local log
+  for log in "${WORKER_LOGS[@]}"; do
+    [[ -f "${log}" ]] || continue
+    if grep -aqE "${FATAL_MARKERS}" "${log}"; then
+      DEAD_STEP="$(basename "${log}" .log)"
+      return 0
+    fi
+  done
+  return 1
+}
+
 cleanup() {
   local rc=$?
   echo
@@ -379,7 +404,7 @@ wait_workers() { # wait_workers <count> <timeout>
       echo "[ready] ${got}/${want} workers active (${waited}s)"
       return 0
     fi
-    if dead_step; then report_dead_step; return 1; fi
+    if dead_step || worker_fatal; then report_dead_step; return 1; fi
     sleep 10; waited=$((waited + 10))
     if (( waited % 60 == 0 )); then echo "[wait] ${got:-0}/${want} active workers after ${waited}s"; fi
   done
