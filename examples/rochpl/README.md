@@ -48,7 +48,7 @@ checks `P*Q == NODES*8` and aborts on a mismatch, so pick the `.dat` whose node 
 | --- | --- | --- |
 | `HPL_INPUT` | *(required)* | HPL `.dat` in `run/` (e.g. `HPL-mi300x-4N.dat`). |
 | `NODES` | `1` | Number of nodes (8 GPUs / ranks each). |
-| `PARTITION` | `mi3008x` | Slurm partition (`mi3508x` for MI355X). |
+| `PARTITION` | *(site-specific placeholder)* | Slurm partition; set it for your cluster. |
 | `P` / `Q` | from `.dat` | Process grid; `P * Q` must equal `NODES*8`. |
 | `SRUN_MPI` | `pmix` | `srun --mpi=` value (PMIx; `pmi2` alone yields singleton ranks). |
 | `GPU_NIC_MAP` | *(auto)* | Per-rank RDMA device list in local-rank order, overriding the sysfs detection. |
@@ -99,11 +99,11 @@ logs/run_<YYYYmmdd_HHMMSS>_<pid>/
 - `N` should be a multiple of `NB` for best efficiency; `NB=640` works well on MI300X/MI355X.
 - Per-rank NIC selection lives in `run/gpu_affinity_wrapper.sh` (rail-optimized RoCE). It pairs
   each rank's GPU with the NIC under the same PCIe switch, read from sysfs at launch the way
-  TransferBench's topology detection does — so it works on both fabrics (`bnxt_re*` on MI300X,
-  `ionic_*` on MI350X) with no table to keep. That matters more than it sounds: `ionic_0` is
-  `0000:06:00.0` on `node-a` and `0000:76:00.0` on `node-b`, so the names follow driver
-  probe order rather than the slot and no fixed list is right on both nodes. Storage NICs are
-  excluded for free — no GPU sits on their PCIe root, so they never win the match.
+  TransferBench's topology detection does — so it works on both fabrics (`bnxt_re*` and `ionic_*`)
+  with no table to keep. That matters more than it sounds: two identically wired nodes can put
+  `ionic_0` at a different PCI address each, because the names follow driver probe order rather
+  than the slot, so no fixed list is right on both. Storage NICs are excluded for free — no GPU
+  sits on their PCIe root, so they never win the match.
 - The map is printed per rank (`Rank 3: GPU 3 (0000:25:00.0) -> NIC bnxt_re3`); pass
   `GPU_NIC_MAP=<dev>,<dev>,…` in local-rank order to override it. Do **not** force ethernet
   (`UCX_NET_DEVICES=ens...`).

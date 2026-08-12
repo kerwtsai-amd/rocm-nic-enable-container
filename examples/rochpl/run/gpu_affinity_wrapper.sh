@@ -4,18 +4,16 @@
 #
 # The GPU->NIC pairing is discovered here rather than tabulated, the same way TransferBench's
 # topology detection does it: walk both devices' sysfs PCI paths and take the NIC that shares the
-# most of it with the GPU (i.e. sits under the same PCIe switch). Two things on this site make a
-# static table the wrong tool:
+# most of it with the GPU (i.e. sits under the same PCIe switch). Two things make a static table
+# the wrong tool:
 #
-#   * Device names are not stable across nodes. node-a and node-b are identical machines
-#     wired identically, yet ionic_0 is 0000:06:00.0 on one and 0000:76:00.0 on the other -- the
-#     name follows the driver's probe order, not the slot. Any hardcoded ionic_<n> list is correct
-#     on at most one of them.
-#   * The two fabrics need different names entirely (bnxt_re* on the MI300X nodes, ionic_* on the
-#     MI350X ones), which a table would have to branch on.
+#   * Device names are not stable across nodes. Two identically wired machines can put ionic_0 at
+#     a different PCI address each -- the name follows the driver's probe order, not the slot. Any
+#     hardcoded ionic_<n> list is correct on at most one of them.
+#   * The two fabrics need different names entirely (bnxt_re* vs ionic_*), which a table would
+#     have to branch on.
 #
-# Storage NICs need no exclusion: nothing on their PCIe root is a GPU, so they never win the match
-# (on the MI300X nodes bnxt_re4/bnxt_re7, on the MI350X ones both bnxt_re*).
+# Storage NICs need no exclusion: nothing on their PCIe root is a GPU, so they never win the match.
 #
 # NOTE: set only HIP/CUDA_VISIBLE_DEVICES (NOT ROCR_VISIBLE_DEVICES). rocHPL selects the
 # device as (local rank % ndevs); with one visible GPU per rank that resolves to the pinned GPU.

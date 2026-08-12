@@ -2,7 +2,7 @@
 # Launch a 1-node (8 GPU) rccl-tests run. Submits a Slurm job via run_apptainer.sh.
 #   ./rccl_1n.sh                     # all_reduce_perf, 8 GPU
 #   BENCH=all_gather_perf ./rccl_1n.sh
-#   PARTITION=mi3508x ./rccl_1n.sh   # MI355X
+#   PARTITION=<your-partition> ./rccl_1n.sh
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 exec env NODES=1 "${SCRIPT_DIR}/../run_apptainer.sh"

@@ -54,9 +54,9 @@ part of `make examples` — it pulls its own engine image instead of stacking on
 ```bash
 cd examples/infera
 
-./run_apptainer.sh                       # 1 node, 2 mixed workers, Qwen3-0.6B, on mi3002x
-MODE=pd ./run_apptainer.sh               # 2 nodes, prefill|decode over RoCE, on mi3008xl
-WORKERS=8 PARTITION=mi3008x GPUS=8 ./run_apptainer.sh    # a full node of mixed workers
+./run_apptainer.sh                       # 1 node, 2 mixed workers, Qwen3-0.6B
+MODE=pd ./run_apptainer.sh               # 2 nodes, prefill|decode over RoCE
+WORKERS=8 PARTITION=<8-gpu> GPUS=8 ./run_apptainer.sh    # a full node of mixed workers
 MODEL=Qwen/Qwen3-8B TP=2 ./run_apptainer.sh
 
 KEEP_ALIVE=900 ./run_apptainer.sh        # hold the endpoint open 15 min, to curl or benchmark
@@ -69,11 +69,11 @@ KEEP_ALIVE=3600 ./run/qwen235b_pd.sh     # its defaults still take a caller's ov
 The launcher creates a timestamped run folder and submits itself; a direct
 `sbatch run_apptainer.sh` also works (it falls back to `SLURM_SUBMIT_DIR`).
 
-`MODE=pd` needs **two MI300X nodes** — the `bnxt_re` fabric is what the KV path is built on, and
-the MI350X nodes are wired differently (see [Fabric notes](#fabric-notes)). Only `mi3008xl` (or
-`catchall`) will allocate more than one node, and with a small number of nodes shared cluster-wide the job
-often sits in `PENDING (Resources)` for a while: `squeue -u $USER` to watch, `sinfo -p mi3008xl`
-to see how many are free before you submit.
+`MODE=pd` needs **two nodes on the same `bnxt_re` fabric** — that is what the KV path is built on,
+and an `ionic` node is wired differently (see [Fabric notes](#fabric-notes)). Set `PARTITION` to
+one your site lets a job span two nodes on; where such nodes are scarce the job will sit in
+`PENDING (Resources)` for a while, so `squeue -u $USER` to watch and `sinfo -p <partition>` to see
+how many are free before you submit.
 
 Ports are derived from the job id (`20000 + jobid % 10000`), so concurrent runs and other
 tenants of a shared node never collide. The router URL is printed at the top of the job output;
@@ -112,8 +112,8 @@ egress path rather than the client, so `--max-workers` and `HF_XET_HIGH_PERFORMA
 little. Watch it with `du -sh`, and note that in-flight files are preallocated under
 `<local-dir>/.cache/huggingface/download`, so short samples read far faster than the real rate.
 
-Weight loading is the long pole for a large model — hundreds of GB off shared storage into eight GPUs —
-so give the job room: `READY_TIMEOUT=2400 TIME=2:00:00`.
+Weight loading is the long pole for a large model — hundreds of GB off shared storage into eight
+GPUs — so give the job room: `READY_TIMEOUT=2400 TIME=2:00:00`.
 
 ### Environment variables
 
@@ -123,7 +123,7 @@ so give the job room: `READY_TIMEOUT=2400 TIME=2:00:00`.
 | `MODEL` | `Qwen/Qwen3-0.6B` | HF id, or a directory of weights (bind-mounted automatically — see [Local weights](#local-weights)). |
 | `WORKERS` | `2` | Mixed workers (`MODE=pd` is always 1 prefill + 1 decode). |
 | `TP` | `1` | Tensor-parallel GPUs per worker. |
-| `PARTITION` | `mi3002x` / `mi3008xl` | Slurm partition. `MODE=pd` needs a multi-node one. |
+| `PARTITION` | *(site-specific placeholder)* | Slurm partition. `MODE=pd` needs a multi-node one. |
 | `GPUS` | `WORKERS*TP` / `8` | GPUs per node to request. |
 | `ROUTER_POLICY` | `kv-aware` / `round-robin` | Worker selection. Defaults to `kv-aware` for `mixed`, `round-robin` for `pd` (PD workers publish no KV events, so kv-aware would have no feed). |
 | `HF_HOME` | `$WORK/hf-cache` | Weight cache, shared across runs. |
@@ -295,18 +295,18 @@ it, replacing the short output an agent step really has with a padded one.
 
 ## Fabric notes
 
-Three things about this cluster that the engine's own defaults get wrong, all handled by the
+Three things a `bnxt_re` RoCE node gets wrong under the engine's own defaults, all handled by the
 launcher. Infera's node probe ships in the image if you want to re-check a node yourself:
 
 ```bash
-srun -p mi3008x -N1 -n1 --gres=gpu:8 -t 10 apptainer exec infera.sif \
+srun -p "${PARTITION}" -N1 -n1 --gres=gpu:8 -t 10 apptainer exec infera.sif \
   bash -c 'PYTHONNOUSERSITE=1 python3 -m infera.tools.preflight --network --mooncake'
 ```
 
 **1. KV registration mode.** Mode **A** (bare `ibv_reg_mr` against a peer-memory module) is
-viable and best here: `ib_peer_mem` is loaded with `bnxt_re` registered against it
-(`grep ib_peer_mem /proc/modules` shows it in use), so a device pointer registers directly —
-nothing is pinned, the KV pool is not duplicated in VRAM, and all 400G rails can carry KV.
+viable and best here: where `ib_peer_mem` is loaded with `bnxt_re` registered against it
+(`grep ib_peer_mem /proc/modules` shows it in use), a device pointer registers directly —
+nothing is pinned, the KV pool is not duplicated in VRAM, and every 400G rail can carry KV.
 No dma-buf image rebuild, no KV-pool cap:
 
 ```
@@ -315,29 +315,28 @@ MC_DISABLE_HIP_TRANSPORT=1 MOONCAKE_DISABLE_HIP_DMABUF=1 NCCL_IB_DISABLE=1
 
 **2. `MC_GID_INDEX=3`.** `bnxt_re` exposes its IPv4-mapped RoCEv2 GID at index 3 (same index
 the rccl-tests example uses for `NCCL_IB_GID_INDEX`). Infera defaults to `1`, the layout of the
-ionic fabric it was tuned on — and this cluster has that fabric too, just not on these nodes:
-the MI350X nodes (`node-*`) carry 8 `ionic_*` compute rails plus 2 `bnxt_re` storage ports,
-and there GID 3 reads back all zeros while GID 1 is the right one. Everything here is for the
-MI300X `bnxt_re` nodes; on an ionic node drop `MC_GID_INDEX` and let the default stand.
+ionic fabric it was tuned on, where GID 3 reads back all zeros and GID 1 is the right one.
+Everything here is for `bnxt_re` nodes; on an ionic node drop `MC_GID_INDEX` and let the default
+stand.
 
 **3. `MC_CUSTOM_TOPO_JSON` must be set explicitly.** `apply_mooncake_topology_default()` pins
 every GPU to a single NIC whenever the node's RoCE NICs span more than one subnet, choosing the
-first NIC of whichever subnet holds the *most* NICs. On this site the eight compute rails each
-own a private `a per-rail /24` while `bnxt_re4` and `bnxt_re7` share `a shared /24`, so the
-**shared storage storage subnet wins 2-to-1** and the whole KV cache would leave the node over a storage
-port. `run/mooncake_topo.py` writes the rail-optimized map instead (GPU → closest compute rail,
-other compute rails as fallback, storage NICs excluded); because the engine's default is
-set-if-unset, providing the variable takes precedence. The GPU→NIC table is the same validated
-one the rocHPL example uses; override with `INFERA_KV_RAILS` on a node wired differently.
+first NIC of whichever subnet holds the *most* NICs. On a node where each compute rail has its own
+subnet and a couple of ports share one storage subnet, the **storage subnet wins** and the whole
+KV cache would leave the node over a storage port. `run/mooncake_topo.py` writes the
+rail-optimized map instead (GPU → closest compute rail, other compute rails as fallback, storage
+NICs excluded); because the engine's default is set-if-unset, providing the variable takes
+precedence. The GPU→NIC mapping is discovered the same way the rocHPL example does it; override
+with `INFERA_KV_RAILS` on a node wired differently.
 
 ## Container notes
 
-Four things that have nothing to do with Infera but will stop the engine dead in a container on
-this cluster. All are handled by the launcher; they are written down because the failure modes
-are unhelpful and expensive to rediscover.
+Four things that have nothing to do with Infera but will stop the engine dead in a container on a
+site configured like this. All are handled by the launcher; they are written down because the
+failure modes are unhelpful and expensive to rediscover.
 
-**Host libraries are injected whether you ask or not.** `/etc/apptainer/apptainer.conf` here sets
-`always use rocm = yes`, so the host's ROCm, OpenCL, libdrm and **libnuma** are placed in
+**Host libraries are injected whether you ask or not.** If `/etc/apptainer/apptainer.conf` sets
+`always use rocm = yes`, the host's ROCm, OpenCL, libdrm and **libnuma** are placed in
 `/.singularity.d/libs` for every container — with no `--no-rocm` to opt out — and that directory
 is searched before the image's own libraries. An Ubuntu 24.04 host's `libnuma.so.1` then shadows
 a 22.04-based image's copy and `import torch` fails with

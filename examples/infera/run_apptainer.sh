@@ -6,9 +6,9 @@
 #SBATCH --gres=gpu:2
 #SBATCH -t 1:00:00
 #
-# No --mem / --cpus-per-task here: this site's submission filter sizes both from the GPU count
-# (a 2-GPU share of mi3002x gets 40 CPUs and 400 GB), and asking for --mem=0 on a partition
-# whose nodes are shared would claim memory the job has no business holding.
+# No --mem / --cpus-per-task here: sites that share nodes between jobs usually size both from the
+# requested GPU count, and asking for --mem=0 on a shared partition would claim memory the job has
+# no business holding. Add them if your site does not do this.
 #
 # ROCm Infera (OpenAI-compatible router + vLLM engine workers) under Slurm + Apptainer.
 #
@@ -26,9 +26,12 @@
 # single-node etcd (--discovery-backend etcd --request-transport http), which is also what
 # Infera's own PD e2e suite does on Slurm (tests/e2e/harness/cluster.py upstream).
 #
+# The PARTITION defaults below are placeholders from one site's Slurm configuration; set
+# PARTITION (and the #SBATCH line above) to your own.
+#
 # Usage: ./run_apptainer.sh                        # 1-node, 2 mixed workers, Qwen3-0.6B
-#   MODE=pd ./run_apptainer.sh                     # 2-node PD over RoCE (mi3008xl)
-#   WORKERS=8 PARTITION=mi3008x GPUS=8 ./run_apptainer.sh
+#   MODE=pd PARTITION=<multi-node> ./run_apptainer.sh   # 2-node PD over RoCE
+#   WORKERS=8 PARTITION=<8-gpu> GPUS=8 ./run_apptainer.sh
 #   MODEL=Qwen/Qwen3-8B TP=2 ./run_apptainer.sh
 #   KEEP_ALIVE=600 ./run_apptainer.sh              # leave the endpoint up 10 min after the smoke test
 
@@ -98,7 +101,8 @@ case "${MODE}" in
     ROUTER_KV_ARGS="--kv-event-transport zmq"
     ;;
   pd)
-    # One prefill + one decode worker, one per node. Only mi3008xl / catchall allow >1 node.
+    # One prefill + one decode worker, one per node -- so PARTITION has to be one your site lets
+    # a job span two nodes on, which is not always the default 8-GPU partition.
     WORKERS=2
     NODES=2
     PARTITION="${PARTITION:-mi3008xl}"
@@ -163,12 +167,12 @@ NODE0="${NODE_LIST[0]}"
 NODE1="${NODE_LIST[1]:-}"
 if [[ "${MODE}" == "pd" && -z "${NODE1}" ]]; then
   echo "ERROR: MODE=pd needs 2 nodes; allocation has ${SLURM_JOB_NODELIST}" >&2
-  echo "       Use a multi-node partition (PARTITION=mi3008xl)." >&2
+  echo "       Set PARTITION to one that allows a 2-node allocation." >&2
   exit 1
 fi
 
-# A node's control-plane address: the management NIC (the management subnet on this site), which is what
-# the hostname resolves to. Skip 127.* -- a node resolves ITSELF to 127.0.1.1 via /etc/hosts,
+# A node's control-plane address: the management NIC, which is what the hostname resolves to
+# (the RoCE rails are a separate data plane). Skip 127.* -- a node resolves ITSELF to 127.0.1.1,
 # and etcd/router advertised on loopback are invisible to the other node.
 # `|| true` because pipefail turns an unresolvable name into a fatal error before the caller
 # gets to print a useful message.
@@ -221,8 +225,8 @@ if [[ "${APPTAINER_ROCM:-1}" == "1" ]]; then GPU_ARGS=( --rocm ); fi
 # Common env for anything running infera inside the container. Caches go to the run dir:
 # the image is read-only and --writable-tmpfs is too small for a torch/triton compile cache.
 #
-# The LD_LIBRARY_PATH line is load-bearing on this site. Its apptainer.conf sets
-# `always use rocm = yes`, so the host's ROCm/OpenCL/libdrm/libnuma are injected into
+# The LD_LIBRARY_PATH line is load-bearing wherever apptainer.conf sets
+# `always use rocm = yes`: the host's ROCm/OpenCL/libdrm/libnuma are then injected into
 # /.singularity.d/libs for EVERY container whether or not --rocm was passed (there is no
 # --no-rocm to opt out). That directory lands in LD_LIBRARY_PATH, which is searched before the
 # default path, so the host's libnuma.so.1 (Ubuntu 24.04, GLIBC_2.38) shadows the engine
@@ -247,14 +251,14 @@ if [[ "${APPTAINER_ROCM:-1}" == "1" ]]; then GPU_ARGS=( --rocm ); fi
 # stock `apptainer pull docker://rocm/infera:...` image.
 #
 # The Triton and Inductor caches must stay on node-local disk. They are written by every rank of
-# a worker at once, and on shared storage a rename is not atomic as seen from another reader, so one rank
-# picks up a half-written kernel object and takes the engine down:
+# a worker at once, and on a shared parallel filesystem a rename is not necessarily atomic as seen
+# from another reader, so one rank picks up a half-written kernel object and takes the engine down:
 #   InductorError: Failed to run autotuning code block:
 #     [Errno 2] No such file or directory: '.../triton_poi_fused_1.hsaco'
 # The surviving ranks then wait on it forever ("No available shared memory broadcast block found").
 # This is not something per-step directories fix -- at TP=8 the eight ranks of one worker race
-# each other. /tmp here is a node-local array, so renames are atomic; the job id and step
-# name keep concurrent runs apart. vLLM's own cache root can stay on the shared filesystem
+# each other. Renames are atomic on node-local /tmp; the job id and step name keep concurrent runs
+# apart. vLLM's own cache root can stay on the shared filesystem
 # because vLLM gives each rank its own subdirectory under it (rank_<n>_<dp>), and HF_HOME is
 # shared safely too -- huggingface_hub locks properly.
 common_env() { # <step-name>
@@ -272,8 +276,8 @@ EOF
 }
 
 # Mooncake KV-registration env for the PD data plane, mode A: bare ibv_reg_mr against a
-# peer-memory module. `ib_peer_mem` is loaded on this site MI300X nodes with bnxt_re
-# registered against it, so a device pointer registers directly -- nothing is pinned, the KV
+# peer-memory module. Where `ib_peer_mem` is loaded with bnxt_re registered against it,
+# a device pointer registers directly -- nothing is pinned, the KV
 # pool is not duplicated, and every 400G rail can carry KV. Confirm on a node with:
 #   python3 -m infera.tools.preflight.mooncake_mode
 #

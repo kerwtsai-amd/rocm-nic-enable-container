@@ -42,9 +42,9 @@ PROVIDER_DIR   := providers
 
 # Provider versions have to match the host's kernel drivers, so they are read off this machine's
 # sysfs when it has the NIC in question -- building on a compute node then needs no flags at all.
-# A login node usually has neither (or only one) of them, so each falls back to the version
-# this site's nodes run. Override either explicitly to build for a host you are not on, and see
-# `scripts/host-nic-versions.sh` on the target node for what to pass.
+# A login node usually has neither (or only one) of them, so each falls back to a published
+# version that is merely a starting point. Override either explicitly to build for a host you are
+# not on, and see `scripts/host-nic-versions.sh` on the target node for what to pass.
 HOST_AINIC_BUNDLE := $(shell bash scripts/host-nic-versions.sh --ionic-bundle 2>/dev/null)
 HOST_BNXT_VERSION := $(shell bash scripts/host-nic-versions.sh --bnxt-version 2>/dev/null)
 AINIC_BUNDLE   ?= $(if $(HOST_AINIC_BUNDLE),$(HOST_AINIC_BUNDLE),1.117.5-a-147)

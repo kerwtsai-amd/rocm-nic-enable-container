@@ -38,6 +38,7 @@ else
 fi
 SIF="${TB_SIF:-${REPO}/transferbench.sif}"
 
+# Site-specific placeholder; set PARTITION for your own cluster.
 PARTITION="${PARTITION:-mi3008x}"
 SIZE="${SIZE:-}"                       # bytes; empty -> TransferBench default size sweep
 NUM_QUEUE_PAIRS="${NUM_QUEUE_PAIRS:-1}"

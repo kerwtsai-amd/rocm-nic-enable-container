@@ -16,12 +16,13 @@
 #
 # So pick the bundle that matches the host: `modinfo ionic_rdma | grep ^version` (or `dpkg -l
 # ionic-dkms`) names the driver release, and `ibv_devinfo | grep fw_ver` names the bundle. The
-# default below is what this site's MI350X nodes run.
+# default below is only a fallback for a machine with no AI NIC to detect -- pass --bundle, or
+# AINIC_BUNDLE, for the host you are actually building for.
 #
 # The prebuilt .deb is preferred over building the source because it is the very binary the host
 # runs, and because only the newest bundles publish source at all -- that source targets the
-# upstreamed in-tree ionic driver (kernel ABI 1), not the out-of-tree DKMS driver (ABI 4) deployed
-# on the MI350X nodes today.
+# upstreamed in-tree ionic driver (kernel ABI 1), not the out-of-tree DKMS driver (ABI 4) a host
+# on one of the older bundles is likely to be running.
 #
 # Downloads land in <dest>/<bundle>/, so the bundle a provider came from stays attached to it: two
 # clusters on different AI NIC releases can be staged side by side, and a stale download can never

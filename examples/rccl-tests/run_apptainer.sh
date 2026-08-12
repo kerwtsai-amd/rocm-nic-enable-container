@@ -2,9 +2,9 @@
 #SBATCH -J rccl-apptainer
 # 1-node x 8 GPU (8 ranks) on MI300X by default.
 #SBATCH -N 1
-# MI300X-only partition. The shared `catchall` partition ALSO contains MI350 nodes; a multi-node
-# job there can spill onto MI350 and die at launch (PMIx UNPACK_READ_PAST_END_OF_BUFFER).
-# Override with PARTITION= for MI355X (e.g. PARTITION=mi3508x).
+# A placeholder partition name from one site's Slurm configuration; set PARTITION for your own.
+# Pick one whose nodes are homogeneous: a multi-node job that spills across two GPU generations
+# dies at launch (PMIx UNPACK_READ_PAST_END_OF_BUFFER), so avoid a mixed-hardware catch-all.
 #SBATCH --partition=mi3008x
 #SBATCH --ntasks-per-node=8
 #SBATCH --cpus-per-task=8
@@ -60,7 +60,7 @@ BENCH_ARGS="${BENCH_ARGS:--b ${MINBYTES} -e ${MAXBYTES} -f ${STEPFACTOR} -g ${NG
 # Number of nodes (8 GPUs / ranks each). Overrides the #SBATCH -N default.
 NODES="${NODES:-1}"
 
-# Slurm partition. Default MI300X-only (mi3008x). Use mi3508x for MI355X.
+# Slurm partition -- site-specific placeholder; override for your cluster.
 PARTITION="${PARTITION:-mi3008x}"
 
 # Slurm wall time. rccl-tests finishes fast; 1h is plenty even for a full sweep.

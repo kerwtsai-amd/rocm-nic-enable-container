@@ -36,7 +36,7 @@ cd examples/rccl-tests
 ./run/rccl_6n.sh                       # 6 nodes, 48 GPU
 
 BENCH=all_gather_perf ./run/rccl_4n.sh # a different collective
-PARTITION=mi3508x     ./run/rccl_2n.sh # run on MI355X
+PARTITION=<your-partition> ./run/rccl_2n.sh # pick the Slurm partition
 NODES=2 MAXBYTES=8G ITERS=50 ./run_apptainer.sh   # drive run_apptainer.sh directly
 ```
 
@@ -50,7 +50,7 @@ timestamped run folder and submits itself — run them as `./run/rccl_2n.sh`. A 
 | --- | --- | --- |
 | `BENCH` | `all_reduce_perf` | Perf binary: `all_gather_perf`, `alltoall_perf`, `broadcast_perf`, `reduce_scatter_perf`, `sendrecv_perf`, … |
 | `NODES` | `1` | Number of nodes (8 GPUs / ranks each). |
-| `PARTITION` | `mi3008x` | Slurm partition (`mi3508x` for MI355X). |
+| `PARTITION` | *(site-specific placeholder)* | Slurm partition; set it for your cluster. |
 | `MINBYTES` / `MAXBYTES` | `8` / `16G` | Message-size sweep range. |
 | `STEPFACTOR` | `2` | Size step factor (doubling). |
 | `ITERS` / `WARMUP` | `100` / `20` | Timed / warmup iterations. |

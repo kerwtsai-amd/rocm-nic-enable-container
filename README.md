@@ -41,9 +41,11 @@ make clean                                 # remove built *.sif
 
 Provider versions are pinned with `AINIC_BUNDLE=` (ionic, default `1.117.5-a-147`) and
 `BNXT_VERSION=` (bnxt, default `234.0.154.0`). **Both have to track the host**, see
-[Matching the host driver version](#matching-the-host-driver-version); the defaults are what
-this site's nodes run. `scripts/fetch-libionic.sh --list` shows the AI NIC bundles that exist
-upstream, and `AINIC_CODENAME=jammy` takes the 22.04 build of the provider for a 22.04 base image.
+[Matching the host driver version](#matching-the-host-driver-version); the defaults apply only
+when the building machine has no such NIC to read the version off, so treat them as a starting
+point rather than the right answer for your cluster. `scripts/fetch-libionic.sh --list` shows the
+AI NIC bundles that exist upstream, and `AINIC_CODENAME=jammy` takes the 22.04 build of the
+provider for a 22.04 base image.
 
 ### Base images
 
@@ -182,6 +184,30 @@ dimension of the image name: only the ROCm base image is.
 > — and the NIC is simply absent from `ibv_devinfo`, so the workload fails later and somewhere else.
 > A subtler mismatch gives garbled RDMA, degraded bandwidth or crashes. See
 > [Matching the host driver version](#matching-the-host-driver-version).
+
+## Agent skills
+
+The repo doubles as a skills plugin: `skills/` holds three
+[Agent Skills](https://code.claude.com/docs/en/skills) that teach an agent the build targets, the
+provider-vs-host version rule, the launcher conventions and the failure modes documented above,
+with a `.claude-plugin/` and a `.cursor-plugin/` manifest beside them.
+
+| Skill | Covers |
+| --- | --- |
+| `rocm-nic-container` | Base images, `PROVIDERS`, pinning the provider to the host driver, `rocm-nic-check`. |
+| `rocm-nic-benchmarks` | rccl-tests / rocHPL / TransferBench: building, launching, sizing, the fabric env. |
+| `rocm-nic-infera` | Infera serving, `MODE=pd` KV over RoCE, benchmarking, the container gotchas. |
+
+Cursor loads them in this workspace already, through the `.cursor/skills/` symlinks. Elsewhere:
+
+```bash
+# Claude Code
+/plugin marketplace add kerwtsai-amd/rocm-bnxt-container
+/plugin install rocm-nic-container@rocm-nic-container
+
+# any other agent — copy the folders into its skills directory
+cp -r skills/* ~/.cursor/skills/          # or ~/.claude/skills/, ~/.codex/skills/, ...
+```
 
 ## License
 

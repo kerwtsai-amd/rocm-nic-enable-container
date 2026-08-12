@@ -3,26 +3,27 @@
 
 Infera's own default (``infera.engine.rocm_rdma_env.apply_mooncake_topology_default``)
 pins EVERY GPU to one NIC as soon as the node's RoCE NICs span more than one subnet,
-picking the first NIC of whichever subnet holds the most NICs. On this site that
-rule lands on the shared storage storage NIC: the eight compute rails each own a private
-``a per-rail /24``, while ``bnxt_re4`` and ``bnxt_re7`` share ``a shared /24`` --
-so the storage subnet "wins" 2-to-1 and the whole KV cache would leave the node over
-a storage port. Writing MC_CUSTOM_TOPO_JSON ourselves takes precedence (the default
-is set-if-unset) and restores the rail-optimized mapping: each GPU registers its KV
-on the NIC behind the same PCIe switch, with the other compute rails as fallback.
+picking the first NIC of whichever subnet holds the most NICs. That rule misfires on
+any node whose compute rails each sit on their own subnet while a couple of ports on a
+shared subnet serve storage: the storage subnet then holds the most NICs, "wins", and
+the whole KV cache would leave the node over a storage port. Writing
+MC_CUSTOM_TOPO_JSON ourselves takes precedence (the default is set-if-unset) and
+restores the rail-optimized mapping: each GPU registers its KV on the NIC behind the
+same PCIe switch, with the other compute rails as fallback.
 
 The mapping is discovered from sysfs rather than tabulated, the same way TransferBench's
 topology detection does it: walk both devices' PCI paths and take the NIC that shares the
 most of it with the GPU. A fixed table cannot do this job here --
 
-  * Device names are not stable across nodes. node-a and node-b are identical
-    machines wired identically, yet ``ionic_0`` is ``0000:06:00.0`` on one and
-    ``0000:76:00.0`` on the other: the name follows the driver's probe order, not the slot.
-  * The MI300X and MI350X nodes use different providers entirely (``bnxt_re*`` vs ``ionic_*``).
+  * Device names are not stable across nodes. Two identically wired machines can put
+    ``ionic_0`` at a different PCI address each: the name follows the driver's probe
+    order, not the slot.
+  * Nodes of different generations use different providers entirely (``bnxt_re*`` vs
+    ``ionic_*``).
 
 Storage NICs need no exclusion: the rail set is "the NICs that are closest to some GPU",
-which they never are (``bnxt_re7`` shares a PCIe root with GPU 5 on the MI300X nodes, but
-``bnxt_re6`` sits closer). Override the whole thing with INFERA_KV_RAILS if a node reads
+which they never are -- a storage port may share a PCIe root with some GPU, but a compute
+rail always sits closer. Override the whole thing with INFERA_KV_RAILS if a node reads
 wrong -- a comma-separated device list in visible-GPU order.
 
 Keys are the engine's *logical* device indices. KFD only exposes the topology nodes the

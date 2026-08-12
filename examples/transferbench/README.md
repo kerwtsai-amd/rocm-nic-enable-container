@@ -36,7 +36,7 @@ cd examples/transferbench
 SIZE=268435456 ./run_a2a_n.sh           # fixed 256 MiB transfers
 NUM_QUEUE_PAIRS=2 ./run_a2a_n.sh        # more queue pairs per NIC transfer
 CLOSEST_NIC=2,3,1,0,8,9,6,5 ./run_a2a_n.sh   # override the per-GPU nearest-NIC mapping
-PARTITION=mi3508x ./run_a2a_n.sh        # run on MI355X
+PARTITION=<your-partition> ./run_a2a_n.sh    # pick the Slurm partition
 ```
 
 `./run_a2a_n.sh` creates a timestamped `logs/run_<ts>/{logs,results}` folder and submits
@@ -54,7 +54,7 @@ apptainer exec --rocm transferbench.sif /opt/transferbench/TransferBench a2a_n
 | `SIZE` | *(TB default)* | Transfer size in bytes (e.g. `268435456` for 256 MiB). |
 | `NUM_QUEUE_PAIRS` | `1` | Queue pairs per NIC transfer. |
 | `CLOSEST_NIC` | *(auto)* | Comma-separated per-GPU nearest-NIC indices override. |
-| `PARTITION` | `mi3008x` | Slurm partition (`mi3508x` for MI355X). |
+| `PARTITION` | *(site-specific placeholder)* | Slurm partition; set it for your cluster. |
 | `TB_REPO` / `TB_SIF` | this dir / `transferbench.sif` | Override repo dir / image path. |
 
 ## Output
@@ -65,8 +65,9 @@ logs/run_<YYYYmmdd_HHMMSS>_<pid>/
 └── results/  a2a_n.out   (full stdout: the SRC x DST bandwidth matrix + aggregate BW)
 ```
 
-On an MI355X node with 8 Pensando Pollara 400 NICs (`SIZE=268435456`), each NIC executor carries
-near the 400G line rate, for a proportional aggregate across the 64 GPU pairs. If the
-matrix comes out empty or the run dies in `ibv_reg_mr`, check the job's stderr for
+With one NIC executor per rail (`SIZE=268435456`), a healthy run has every executor near the
+fabric's line rate and the aggregate scaling with the number of GPU pairs; a rail that has fallen
+back to a slower path stands out as one low row in the matrix. If the matrix comes out empty or
+the run dies in `ibv_reg_mr`, check the job's stderr for
 `libibverbs: Warning: Driver ionic does not support the kernel ABI`: that is the image's provider
 not matching the host driver, not a fabric problem (see the repo README).

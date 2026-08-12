@@ -2,7 +2,7 @@
 #SBATCH -J rochpl-apptainer
 # 1-node x 8 GPU (8 ranks) on MI300X. Override with NODES=... ./run_apptainer.sh
 #SBATCH -N 1
-#SBATCH --partition=catchall
+#SBATCH --partition=mi3008x
 #SBATCH --ntasks-per-node=8
 #SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:8
@@ -44,9 +44,9 @@ SIF="${ROCHPL_SIF:-${REPO}/rochpl.sif}"
 HPL_INPUT="${HPL_INPUT:-}"
 NODES="${NODES:-1}"
 
-# Slurm partition. Default MI300X-only (mi3008x) so multi-node jobs queue for MI300X instead of
-# spilling onto MI350 nodes in the shared `catchall` partition (which crashes PMIx at launch). Use
-# mi3508x for MI355X.
+# Slurm partition -- a placeholder from one site's configuration; set it to your own. Pick one
+# whose nodes are homogeneous: a multi-node job that spans two GPU generations crashes PMIx at
+# launch, so a mixed-hardware catch-all partition is the wrong choice here.
 PARTITION="${PARTITION:-mi3008x}"
 
 if [[ -z "${HPL_INPUT}" ]]; then
