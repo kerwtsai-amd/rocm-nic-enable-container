@@ -1,9 +1,11 @@
 # Built Apptainer/Singularity images (base.sif + examples/*/*.sif; can be many GB)
 *.sif
 
-# Broadcom libbnxt_re provider source tarball — proprietary, obtain separately
-# (see README "Prerequisites"). Must sit next to base.def at build time.
+# Userspace RDMA providers staged in providers/ at build time: libionic (prebuilt .deb, or source
+# with --source) is fetched by scripts/fetch-libionic.sh into providers/<ai-nic-bundle>/, libbnxt_re
+# is proprietary and obtained separately (see README).
 *.tar.gz
+*.deb
 
 # Apptainer build scratch
 .apptainer-tmp/

@@ -1,14 +1,16 @@
 # Example: TransferBench `a2a_n`
 
 [TransferBench](https://github.com/ROCm/TransferBench) built on top of the repo's `base.sif`
-(ROCm + libbnxt_re), demonstrating the **`a2a_n`** preset: all-to-all GPU-to-GPU transfers
-over **nearest-NIC RDMA** on the Broadcom `bnxt_re` 400G RoCEv2 fabric.
+(ROCm + userspace RDMA providers), demonstrating the **`a2a_n`** preset: all-to-all GPU-to-GPU
+transfers over **nearest-NIC RDMA** on a 400G RoCEv2 fabric — Broadcom `bnxt_re` or Pensando
+`ionic`, whichever the host has.
 
 `a2a_n` is **single-node** and needs no MPI — for every SRC→DST GPU pair it drives an RDMA
 transfer using the NIC closest to the SRC GPU (read) and the NIC closest to the DST GPU
 (write), then prints a SRC×DST bandwidth matrix with row/column totals and aggregate BW.
-TransferBench `dlopen()`s libibverbs at runtime, so the base image's `libbnxt_re` provider is
-what enables the `bnxt_re` path.
+TransferBench `dlopen()`s libibverbs at runtime, so what enables the RDMA path is the base image
+carrying a provider that matches the host's NIC (`apptainer exec base.sif bash -lc 'echo
+$ROCM_NIC_PROVIDERS'` lists what was built in).
 
 ## Files
 
@@ -62,3 +64,9 @@ logs/run_<YYYYmmdd_HHMMSS>_<pid>/
 ├── logs/     slurm-<jobid>.out / .err
 └── results/  a2a_n.out   (full stdout: the SRC x DST bandwidth matrix + aggregate BW)
 ```
+
+On an MI355X node with 8 Pensando Pollara 400 NICs (`SIZE=268435456`), each NIC executor carries
+near the 400G line rate, for a proportional aggregate across the 64 GPU pairs. If the
+matrix comes out empty or the run dies in `ibv_reg_mr`, check the job's stderr for
+`libibverbs: Warning: Driver ionic does not support the kernel ABI`: that is the image's provider
+not matching the host driver, not a fabric problem (see the repo README).

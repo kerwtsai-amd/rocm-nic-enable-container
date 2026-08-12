@@ -243,7 +243,7 @@ if [[ "${APPTAINER_ROCM:-1}" == "1" ]]; then GPU_ARGS=( --rocm ); fi
 # dies before it ever loads the model:
 #   ValueError: invalid literal for int() with base 10: ''   [aiter/jit/utils/cpp_extension.py]
 #   pydantic_core.ValidationError: 1 validation error for VllmConfig
-# base-therock.def repairs this at build time; repeated here so INFERA_SIF can also point at a
+# base.def repairs this at build time; repeated here so INFERA_SIF can also point at a
 # stock `apptainer pull docker://rocm/infera:...` image.
 #
 # The Triton and Inductor caches must stay on node-local disk. They are written by every rank of
@@ -411,6 +411,11 @@ wait_workers() { # wait_workers <count> <timeout>
   echo "ERROR: only ${got:-0}/${want} workers registered after ${timeout}s" >&2
   return 1
 }
+
+# Pre-flight: is the engine image's RDMA provider the one this host's kernel driver expects? A
+# mismatch hides the NICs from libibverbs, and Mooncake then cannot move the KV cache P->D over
+# RoCE. Warn and continue; the guard keeps it quiet on older images.
+apptainer exec "${SIF}" sh -c 'command -v rocm-nic-check >/dev/null && rocm-nic-check' || true
 
 # --- 1. etcd (node 0) -----------------------------------------------------
 # The registry every server and worker coordinates through. Advertised on the management IP,

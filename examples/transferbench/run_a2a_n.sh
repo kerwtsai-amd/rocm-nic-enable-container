@@ -3,7 +3,7 @@
 # Single-node, 8-GPU TransferBench a2a_n (all-to-all over nearest-NIC RDMA).
 #SBATCH -N 1
 #SBATCH --ntasks-per-node=1
-#SBATCH --partition=mi3008x
+#SBATCH --partition=mi3508x
 #SBATCH --cpus-per-task=64
 #SBATCH --gres=gpu:8
 #SBATCH --mem=0
@@ -12,8 +12,9 @@
 #
 # a2a_n is SINGLE-NODE and needs no MPI: it enumerates every GPU on the node and, for each
 # SRC->DST GPU pair, drives an RDMA transfer using the NIC closest to the SRC GPU (read) and the
-# NIC closest to the DST GPU (write). TransferBench dlopen()s libibverbs at runtime, so the base
-# image's libbnxt_re provider is what enables the bnxt_re RoCE path.
+# NIC closest to the DST GPU (write). TransferBench dlopen()s libibverbs at runtime, so what
+# enables the RoCE path is the base image carrying the provider for this host's NIC (see
+# ROCM_NIC_PROVIDERS in the image's /etc/rocm-nic.env).
 #
 # Usage:  ./run_a2a_n.sh            (creates logs/run_<ts>/results/a2a_n.out then submits itself)
 #         SIZE=268435456 ./run_a2a_n.sh          # transfer size in bytes (default: TB default)
@@ -80,6 +81,11 @@ TB_ARGS=( a2a_n )
 
 ENV_KV="NUM_QUEUE_PAIRS=${NUM_QUEUE_PAIRS}"
 [[ -n "${CLOSEST_NIC:-}" ]] && ENV_KV="${ENV_KV},CLOSEST_NIC=${CLOSEST_NIC}"
+
+# Pre-flight: is the image's RDMA provider the one this host's kernel driver expects? A mismatch
+# hides the NICs from libibverbs, and a2a_n then dies inside ibv_reg_mr with nothing pointing at
+# the real cause. Warn and continue; the guard keeps it quiet on older images.
+apptainer exec "${SIF}" sh -c 'command -v rocm-nic-check >/dev/null && rocm-nic-check' || true
 
 srun --chdir="${RESULTS_DIR}" apptainer exec --rocm \
   --env "${ENV_KV}" \

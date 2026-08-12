@@ -11,17 +11,24 @@ a storage port. Writing MC_CUSTOM_TOPO_JSON ourselves takes precedence (the defa
 is set-if-unset) and restores the rail-optimized mapping: each GPU registers its KV
 on the NIC behind the same PCIe switch, with the other compute rails as fallback.
 
-The mapping is per-cluster and cannot be derived reliably from sysfs, so it is the
-same validated GPU->NIC table the rocHPL example uses (examples/rochpl/run/
-gpu_affinity_wrapper.sh). Override with INFERA_KV_RAILS if your node differs.
+The mapping is discovered from sysfs rather than tabulated, the same way TransferBench's
+topology detection does it: walk both devices' PCI paths and take the NIC that shares the
+most of it with the GPU. A fixed table cannot do this job here --
 
-Keys are the engine's *logical* device indices, which take two remappings to reach a
-physical GPU (and therefore a rail). Slurm hands the job a subset of the node's GPUs
-as ROCR_VISIBLE_DEVICES, renumbered from 0; the launcher then picks within that subset
-with HIP_VISIBLE_DEVICES. So a worker with ROCR_VISIBLE_DEVICES=2,3 HIP_VISIBLE_DEVICES=1
-is driving physical GPU 3 and must register KV on GPU 3's rail. Ignoring the ROCR layer
-still works -- every rail routes -- but silently gives up rail optimality on any node the
-job does not hold outright.
+  * Device names are not stable across nodes. node-a and node-b are identical
+    machines wired identically, yet ``ionic_0`` is ``0000:06:00.0`` on one and
+    ``0000:76:00.0`` on the other: the name follows the driver's probe order, not the slot.
+  * The MI300X and MI350X nodes use different providers entirely (``bnxt_re*`` vs ``ionic_*``).
+
+Storage NICs need no exclusion: the rail set is "the NICs that are closest to some GPU",
+which they never are (``bnxt_re7`` shares a PCIe root with GPU 5 on the MI300X nodes, but
+``bnxt_re6`` sits closer). Override the whole thing with INFERA_KV_RAILS if a node reads
+wrong -- a comma-separated device list in visible-GPU order.
+
+Keys are the engine's *logical* device indices. KFD only exposes the topology nodes the
+job's cgroup was given, in ROCr agent order, so the n-th readable GPU node is already
+this process's ROCr device n -- which is what Slurm's ROCR_VISIBLE_DEVICES indexes into,
+and what HIP_VISIBLE_DEVICES then selects within.
 
 Usage:
     mooncake_topo.py [OUT_PATH]        # default: stdout
@@ -32,30 +39,87 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 IB_PATH = "/sys/class/infiniband"
-
-# Physical GPU index -> closest bnxt_re rail (same PCIe switch). bnxt_re4/bnxt_re7
-# are storage ports and appear nowhere, not even as fallback.
-# You should update this list if you build a new base image with a different bnxt_re version and different rail indices.
-DEFAULT_RAILS = [
-    "bnxt_re2",  # GPU 0
-    "bnxt_re3",  # GPU 1
-    "bnxt_re1",  # GPU 2
-    "bnxt_re0",  # GPU 3
-    "bnxt_re8",  # GPU 4
-    "bnxt_re9",  # GPU 5
-    "bnxt_re6",  # GPU 6
-    "bnxt_re5",  # GPU 7
-]
+KFD_NODES = "/sys/class/kfd/kfd/topology/nodes"
+AMDGPU_DRIVER = "/sys/bus/pci/drivers/amdgpu"
+BDF_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$")
 
 
-def rails() -> list[str]:
-    override = os.environ.get("INFERA_KV_RAILS", "").strip()
-    if override:
-        return [r.strip() for r in override.split(",") if r.strip()]
-    return list(DEFAULT_RAILS)
+def _path(p: str) -> list[str]:
+    return os.path.realpath(p).split("/")
+
+
+def _shared(a: list[str], b: list[str]) -> int:
+    """How many leading PCI path components two devices have in common."""
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def active_nics() -> list[tuple[str, list[str]]]:
+    try:
+        names = sorted(os.listdir(IB_PATH))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        try:
+            with open(f"{IB_PATH}/{name}/ports/1/state") as f:
+                if "ACTIVE" not in f.read():
+                    continue
+        except OSError:
+            continue
+        out.append((name, _path(f"{IB_PATH}/{name}/device")))
+    return out
+
+
+def node_gpus() -> list[list[str]]:
+    """PCI paths of every AMD GPU on this node -- not only the ones this job holds.
+
+    The rail *set* has to be the node's, or a job given a couple of GPUs would decide
+    that the node has only a couple of rails and lose the rest as fallback. PCI sysfs is
+    not restricted by the job's cgroup (only the KFD topology nodes are), so this sees
+    all of them regardless of the allocation.
+    """
+    try:
+        entries = sorted(e for e in os.listdir(AMDGPU_DRIVER) if BDF_RE.match(e))
+    except OSError:
+        return []
+    return [_path(f"{AMDGPU_DRIVER}/{e}") for e in entries]
+
+
+def _kfd_gpus() -> list[list[str]]:
+    """PCI paths of the GPUs this process can reach, in ROCr agent order."""
+    try:
+        nodes = sorted(os.listdir(KFD_NODES), key=lambda n: int(n))
+    except (OSError, ValueError):
+        return []
+    out = []
+    for node in nodes:
+        props = {}
+        try:
+            with open(f"{KFD_NODES}/{node}/properties") as f:
+                for line in f:
+                    key, _, value = line.partition(" ")
+                    props[key] = value.strip()
+        except OSError:
+            continue  # a GPU this job was not given
+        if props.get("simd_count", "0") == "0":
+            continue  # a CPU node
+        try:
+            loc = int(props["location_id"])
+            domain = int(props.get("domain", 0))
+        except (KeyError, ValueError):
+            continue
+        bdf = f"{domain:04x}:{loc >> 8:02x}:{(loc >> 3) & 0x1F:02x}.{loc & 7:x}"
+        out.append(_path(f"/sys/bus/pci/devices/{bdf}"))
+    return out
 
 
 def _indices(*names: str) -> list[int] | None:
@@ -66,58 +130,83 @@ def _indices(*names: str) -> list[int] | None:
     return None
 
 
-def visible_devices(n_rails: int) -> list[int]:
-    """Physical GPU indices this process can see, in engine (logical) order."""
-    allocated = _indices("ROCR_VISIBLE_DEVICES") or list(range(n_rails))
-    selected = _indices("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
-    if selected is None:
-        return list(allocated)
-    out = []
-    for i in selected:
-        if i >= len(allocated):
+def visible_gpus() -> list[list[str]]:
+    """This process's GPUs in engine (logical) order."""
+    gpus = _kfd_gpus()
+    # ROCR first, then HIP -- they nest, in that order. CUDA_VISIBLE_DEVICES is an alias of
+    # HIP_VISIBLE_DEVICES, not a third layer, so only the first one set is applied.
+    for names in (("ROCR_VISIBLE_DEVICES",), ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")):
+        selected = _indices(*names)
+        if selected is None:
+            continue
+        if any(i >= len(gpus) for i in selected):
             raise ValueError(
-                f"HIP_VISIBLE_DEVICES selects device {i}, but this job was only given "
-                f"{len(allocated)} GPU(s) (ROCR_VISIBLE_DEVICES={allocated})"
+                f"{'/'.join(names)} selects a device this process cannot see "
+                f"({len(gpus)} GPU(s) visible)"
             )
-        out.append(allocated[i])
-    return out
-
-
-def active(dev: str) -> bool:
-    try:
-        with open(f"{IB_PATH}/{dev}/ports/1/state") as f:
-            return "ACTIVE" in f.read()
-    except OSError:
-        return False
+        gpus = [gpus[i] for i in selected]
+    return gpus
 
 
 def main(argv: list[str]) -> int:
-    rail_list = rails()
-    missing = [d for d in rail_list if not active(d)]
-    if missing:
+    nics = active_nics()
+    if not nics:
         print(
-            f"ERROR: rail(s) {','.join(missing)} are absent or not ACTIVE on "
-            f"{os.uname().nodename}. Check `rdma link` and set INFERA_KV_RAILS.",
+            f"ERROR: no ACTIVE RDMA device on {os.uname().nodename}. Check `rdma link`, "
+            "or set INFERA_KV_RAILS.",
             file=sys.stderr,
         )
         return 1
 
+    def closest(gpu: list[str]) -> str:
+        return max(nics, key=lambda nic: _shared(gpu, nic[1]))[0]
+
     try:
-        devices = visible_devices(len(rail_list))
+        devices = visible_gpus()
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    topo: dict[str, list[list[str]]] = {}
-    for logical, physical in enumerate(devices):
-        if physical >= len(rail_list):
+    if not devices:
+        print(
+            "ERROR: no GPU visible through the KFD topology; cannot map rails. "
+            "Set INFERA_KV_RAILS.",
+            file=sys.stderr,
+        )
+        return 1
+
+    override = os.environ.get("INFERA_KV_RAILS", "").strip()
+    if override:
+        rails = [r.strip() for r in override.split(",") if r.strip()]
+        names = {name for name, _ in nics}
+        missing = [r for r in rails if r not in names]
+        if missing:
             print(
-                f"ERROR: GPU {physical} has no rail in the mapping "
-                f"({len(rail_list)} entries). Set INFERA_KV_RAILS.",
+                f"ERROR: INFERA_KV_RAILS names {','.join(missing)}, which are absent or not "
+                f"ACTIVE on {os.uname().nodename}.",
                 file=sys.stderr,
             )
             return 1
-        preferred = rail_list[physical]
-        fallback = [r for r in rail_list if r != preferred]
+        if len(rails) < len(devices):
+            print(
+                f"ERROR: INFERA_KV_RAILS has {len(rails)} entr(ies) but {len(devices)} GPU(s) "
+                "are visible.",
+                file=sys.stderr,
+            )
+            return 1
+        per_device = rails[: len(devices)]
+        all_rails = rails
+    else:
+        # The node's full rail set, so a job holding a subset of the GPUs still gets every
+        # rail as fallback. dict.fromkeys keeps PCI order and drops the duplicates a node
+        # with more GPUs than NICs would produce.
+        all_rails = list(dict.fromkeys(closest(gpu) for gpu in node_gpus()))
+        per_device = [closest(gpu) for gpu in devices]
+        if not all_rails:
+            all_rails = per_device
+
+    topo: dict[str, list[list[str]]] = {}
+    for logical, preferred in enumerate(per_device):
+        fallback = [r for r in all_rails if r != preferred]
         # Mooncake reads [[preferred...], [fallback...]] per device, and wants the
         # CPU entries too -- a host-memory KV tier registers against those.
         topo[f"cuda:{logical}"] = [[preferred], fallback]

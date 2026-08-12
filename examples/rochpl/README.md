@@ -1,7 +1,7 @@
 # Example: rocHPL
 
 [rocHPL](https://github.com/ROCm/rocHPL) (HPL Linpack) built on top of the repo's `base.sif`
-(ROCm + libbnxt_re), for multi-node GPU runs over the Broadcom `bnxt_re` 400G RoCEv2 fabric.
+(ROCm + userspace RDMA providers), for multi-node GPU runs over the Broadcom `bnxt_re` 400G RoCEv2 fabric.
 
 rocHPL's `install.sh` builds and bundles its own **OpenMPI + UCX** (under `tpl/`) linking
 against the base image's rdma-core/ibverbs, so multi-node runs use `bnxt_re` RoCE via PMIx.
@@ -12,7 +12,7 @@ against the base image's rdma-core/ibverbs, so multi-node runs use `bnxt_re` RoC
 | --- | --- |
 | `rochpl.def` | `From: base.sif`; clones + builds rocHPL (self-contained MPI/UCX under `tpl/`). |
 | `run_apptainer.sh` | Slurm launcher; submits itself, runs `run_rochpl` via `srun --mpi=pmix`. |
-| `run/gpu_affinity_wrapper.sh` | Pins one GPU per rank + its closest `bnxt_re` NIC (rail-optimized). |
+| `run/gpu_affinity_wrapper.sh` | Pins one GPU per rank + its closest RDMA NIC, discovered from sysfs (rail-optimized). |
 | `run/HPL-mi300x-{1,2,4,6}N.dat` | MI300X inputs (`NB=640`, sized per node count). |
 | `run/HPL-mi355x-{1,2,4,6}N.dat` | MI355X inputs. |
 | `run/HPL-sanity.dat` | Small `N=100000` run (~1–2 min on 1 node / 8 GPU). |
@@ -51,6 +51,7 @@ checks `P*Q == NODES*8` and aborts on a mismatch, so pick the `.dat` whose node 
 | `PARTITION` | `mi3008x` | Slurm partition (`mi3508x` for MI355X). |
 | `P` / `Q` | from `.dat` | Process grid; `P * Q` must equal `NODES*8`. |
 | `SRUN_MPI` | `pmix` | `srun --mpi=` value (PMIx; `pmi2` alone yields singleton ranks). |
+| `GPU_NIC_MAP` | *(auto)* | Per-rank RDMA device list in local-rank order, overriding the sysfs detection. |
 | `ROCHPL_REPO` / `ROCHPL_SIF` | this dir / `rochpl.sif` | Override repo dir / image path. |
 
 The score is the `WR...` line (last column = GFLOP/s), e.g.:
@@ -96,5 +97,13 @@ logs/run_<YYYYmmdd_HHMMSS>_<pid>/
 
 - `P * Q` **must** equal the total rank count (`NODES * 8`); a mismatch aborts rocHPL at startup.
 - `N` should be a multiple of `NB` for best efficiency; `NB=640` works well on MI300X/MI355X.
-- Per-rank `bnxt_re` NIC selection lives in `run/gpu_affinity_wrapper.sh` (rail-optimized RoCE).
-  Verify device names with `rdma link`; do **not** force ethernet (`UCX_NET_DEVICES=ens...`).
+- Per-rank NIC selection lives in `run/gpu_affinity_wrapper.sh` (rail-optimized RoCE). It pairs
+  each rank's GPU with the NIC under the same PCIe switch, read from sysfs at launch the way
+  TransferBench's topology detection does — so it works on both fabrics (`bnxt_re*` on MI300X,
+  `ionic_*` on MI350X) with no table to keep. That matters more than it sounds: `ionic_0` is
+  `0000:06:00.0` on `node-a` and `0000:76:00.0` on `node-b`, so the names follow driver
+  probe order rather than the slot and no fixed list is right on both nodes. Storage NICs are
+  excluded for free — no GPU sits on their PCIe root, so they never win the match.
+- The map is printed per rank (`Rank 3: GPU 3 (0000:25:00.0) -> NIC bnxt_re3`); pass
+  `GPU_NIC_MAP=<dev>,<dev>,…` in local-rank order to override it. Do **not** force ethernet
+  (`UCX_NET_DEVICES=ens...`).

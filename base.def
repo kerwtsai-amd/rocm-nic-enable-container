@@ -1,28 +1,124 @@
 Bootstrap: docker
-From: rocm/dev-ubuntu-24.04:7.2-complete
+From: {{ BASE_IMAGE }}
 
-# Clean base image: ROCm + Broadcom libbnxt_re userspace RoCE provider + rdma-core/ibverbs
-# and the build tooling needed by the examples. No workload is baked in here — examples
-# (examples/*/*.def) bootstrap FROM this base.sif and add their own benchmark on top.
+%arguments
+    BASE_IMAGE=rocm/dev-ubuntu-24.04:7.14.0-full
+    PROVIDERS=ionic
+    AINIC_BUNDLE=unknown
+
+# Single template for every base image: a swappable ROCm BASE_IMAGE plus one or more userspace
+# RDMA providers, so RCCL/UCX/ibverbs workloads inside the container get GPU Direct RDMA over the
+# 400G RoCEv2 fabric. The Makefile builds one .sif per BASE_IMAGE from this def:
+#
+#   make base           -> base.sif           rocm/dev-ubuntu-24.04:7.14.0-full    (ROCm 7.14)
+#   make base-rocm72    -> base-rocm72.sif    rocm/dev-ubuntu-24.04:7.2-complete   (ROCm 7.2)
+#   make base-vllm      -> base-vllm.sif      rocm/vllm:...vllm_0.23.0             (+ vLLM)
+#   make base-sglang    -> base-sglang.sif    rocm/sgl-dev:...-rocm7.14            (+ SGLang)
+#   make infera         -> examples/infera/infera.sif  rocm/infera:vllm-v0.1.1     (+ Mooncake)
+#
+# No workload of our own is baked in; examples (examples/*/*.def) bootstrap FROM a base .sif.
+# Note the examples build against /opt/rocm, so they only stack on base.sif / base-rocm72.sif.
+#
+# PROVIDERS names which vendors to install — "ionic" (AMD Pensando Pollara AI NIC), "bnxt"
+# (Broadcom NetXtreme/Thor2), both, or "none". They coexist without conflict: libibverbs dlopen()s
+# one provider per device out of its own directory, so an image carrying both simply works on
+# either fabric. Default is ionic alone because AMD publishes it openly, while Broadcom's is
+# proprietary and has to be staged by hand. Whichever ends up in the image, `rocm-nic-check` inside
+# it compares the result against the host's kernel drivers at run time.
+#
+# The two things that genuinely differ between base images:
+#   * Where ROCm lives — dev-ubuntu-24.04 installs it as apt packages into /opt/rocm, while the
+#     vLLM/SGLang images ship it as TheRock python wheels under site-packages. Resolved in %post.
+#   * Which providers the image already carries — rocm/infera:vllm-v0.1.1 ships AMD's libionic
+#     54.0-187, for instance. Ours overrides it; the original is kept as *.inbox.
 
 %files
-    libbnxt_re-{{ BNXT_VERSION }}.tar.gz /root/
+    providers /root/
+    scripts/rocm-nic-check /usr/local/bin/rocm-nic-check
 
 %environment
     export DEBIAN_FRONTEND=noninteractive
     export TZ=UTC
-    export ROCM_ROOT=/opt/rocm
-    export ROCM_PATH=/opt/rocm
-    export PATH="${ROCM_ROOT}/bin:${PATH}"
-    export LD_LIBRARY_PATH="${ROCM_ROOT}/lib:${ROCM_ROOT}/rocblas/lib"
+    # ROCM_ROOT / PATH / LD_LIBRARY_PATH and the provider inventory, resolved for this BASE_IMAGE
+    # at build time. Sourced after the imported docker env (10-docker2singularity.sh), so it
+    # appends rather than replaces — clobbering LD_LIBRARY_PATH here would break vLLM/SGLang.
+    [ -f /etc/rocm-nic.env ] && . /etc/rocm-nic.env
 
 %post
     set -e
     export DEBIAN_FRONTEND=noninteractive
     export TZ=UTC
-    export ROCM_ROOT=/opt/rocm
 
-    apt-get update && \
+    # Locate ROCm. The base image's own ROCM_PATH is authoritative and is visible here because
+    # Apptainer applies the imported docker env during %post; fall back to the classic location,
+    # then to the wheel layout's own resolver.
+    if [ -n "${ROCM_PATH:-}" ] && [ -d "${ROCM_PATH}" ]; then
+        ROCM_ROOT="${ROCM_PATH}"
+    elif [ -d /opt/rocm/lib ]; then
+        ROCM_ROOT=/opt/rocm
+    elif ROCM_ROOT="$(rocm-sdk path --root 2>/dev/null)" && [ -n "${ROCM_ROOT}" ]; then
+        :
+    else
+        echo "ERROR: could not locate ROCm in base image {{ BASE_IMAGE }}"
+        exit 1
+    fi
+    echo "Using ROCM_ROOT=${ROCM_ROOT}"
+    {
+        echo "export ROCM_ROOT=${ROCM_ROOT}"
+        echo "export ROCM_PATH=${ROCM_ROOT}"
+        echo 'export PATH="${ROCM_ROOT}/bin:${PATH}"'
+        # rocm_sysdeps holds TheRock's private libnl/numactl/libdrm/elfutils copies (SONAMEs
+        # rewritten, so they do not shadow the system rdma-core stack).
+        #
+        # /usr/lib/x86_64-linux-gnu is named explicitly, even though it is already on the
+        # default loader path, because a host with `always use rocm = yes` in apptainer.conf
+        # injects its own ROCm/OpenCL/libdrm/libnuma into /.singularity.d/libs for every
+        # container (with no CLI flag to opt out). That directory goes into LD_LIBRARY_PATH,
+        # which is searched BEFORE the default path, so a host newer than the image shadows
+        # the image's own libraries -- e.g. an Ubuntu 24.04 host's libnuma.so.1 needs
+        # GLIBC_2.38 and breaks `import torch` in a 22.04-based image. Listing the multiarch
+        # dir here restores the image's own libraries ahead of the injected set.
+        echo 'export LD_LIBRARY_PATH="${ROCM_ROOT}/lib:${ROCM_ROOT}/lib/rocm_sysdeps/lib:/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"'
+        # Some base images carry a HIP_PATH pointing at a ROCm patch release they no longer
+        # contain (rocm/infera:vllm-v0.1.1 says /opt/rocm-7.2.0 but ships 7.2.3). hipconfig then
+        # reports an empty version and anything that parses it breaks -- AITER does
+        # int('') and takes vLLM's config validation down with it. Only repair a HIP_PATH that
+        # does not resolve, and only when ROCM_ROOT actually has the version file.
+        if [ ! -f "${HIP_PATH:-/nonexistent}/share/hip/version" ] && \
+           [ -f "${ROCM_ROOT}/share/hip/version" ]; then
+            echo "HIP_PATH=${HIP_PATH:-unset} does not resolve; pinning to ${ROCM_ROOT}" >&2
+            echo 'export HIP_PATH="${ROCM_ROOT}"'
+        fi
+    } > /etc/rocm-nic.env
+
+    # PMIx runtime package name differs across Ubuntu releases (22.04: libpmix2,
+    # 24.04: t64 rename). Resolve it against the base image's own apt rather than hardcoding
+    # one: the wrong name makes apt exit non-zero, and this used to be one long
+    # `apt-get update && apt-get install ...` chain, where set -e does NOT fire for a failure
+    # in the middle -- so the entire rdma/build/diagnostics layer could silently not install.
+    apt-get update
+    if apt-cache show libpmix2t64 >/dev/null 2>&1; then
+        PMIX_RUNTIME=libpmix2t64
+    else
+        PMIX_RUNTIME=libpmix2
+    fi
+    echo "Using PMIX_RUNTIME=${PMIX_RUNTIME}"
+
+    # This set is the union of what the provider builds need and what the examples layered on
+    # top (rocHPL, rccl-tests) need to build UCX/OpenMPI. It is not satisfiable on every base
+    # image: an image carrying a hand-built rdma-core newer than the distro's -- as
+    # rocm/infera:vllm-v0.1.1 does, 54.x against Ubuntu 22.04's 39.x -- makes apt refuse the
+    # whole transaction rather than downgrade, e.g.
+    #   infiniband-diags : Depends: libibnetdisc5 (= 39.0-1) but it is not going to be installed
+    #   libionic-dev : Depends: libionic1 (= 54.0-167...) but 54.0-187-1 is to be installed
+    # Those images already ship everything the provider builds need, so a failure here is a
+    # warning; the hard requirements are asserted immediately afterwards instead.
+    #
+    # libibmad-dev is in the list for its headers, not its library: both providers decide which
+    # rdma-core generation to compile against by grepping the installed headers, and both consult
+    # infiniband/{mad,umad}.h to separate the newest generations from the rest. With the headers
+    # absent the grep silently returns nothing and the build picks a different generation without
+    # warning -- for libionic on rdma-core 50 that is v54 instead of the correct v45.
     apt-get install -y \
         ca-certificates \
         git \
@@ -32,6 +128,8 @@ From: rocm/dev-ubuntu-24.04:7.2-complete
         infiniband-diags \
         ibverbs-utils \
         libibverbs-dev \
+        libibmad-dev \
+        libibumad-dev \
         automake \
         autoconf \
         libtool \
@@ -66,47 +164,206 @@ From: rocm/dev-ubuntu-24.04:7.2-complete
         libpmi2-0-dev \
         libpmi2-0 \
         libpmix-dev \
-        libpmix2t64 \
-        && rm -rf /var/lib/apt/lists/*
+        "${PMIX_RUNTIME}" \
+    || echo "WARNING: apt could not satisfy the full package set (see above); relying on what the base image already provides" >&2
+    rm -rf /var/lib/apt/lists/*
 
-    # Broadcom bnxt_re userspace provider ({{ BNXT_VERSION }}).
-    # Clean tree + tar flags: tarball may ship a dirty build tree (duplicate paths, foreign
-    # uid/gid). Without --no-same-owner, extraction can hit "Operation not permitted"; without
-    # rm -rf / --overwrite, retries or hardlink-heavy archives hit "File exists".
-    # Kept as separate statements, not one long && chain: set -e does not fire for a failure in
-    # the middle of an && list, which is how a broken provider install can slip through silently.
-    BNXT_TARBALL=/root/libbnxt_re-{{ BNXT_VERSION }}.tar.gz
-    BNXT_SRC=/tmp/libbnxt_re-{{ BNXT_VERSION }}
-    rm -rf "${BNXT_SRC}"
-    cd /tmp
-    tar --no-same-owner --no-same-permissions --overwrite -xzf "${BNXT_TARBALL}"
-    cd "${BNXT_SRC}"
-    sh autogen.sh
-    ./configure --prefix=/usr --sysconfdir=/etc
-    make -j$(nproc)
-    make install
-
-    # libibverbs only dlopen()s providers out of its own directory, so the built .so has to be
-    # placed there. --prefix=/usr makes libtool install into plain /usr/lib rather than the
-    # multiarch dir, so look in both. The -rdmav<N> suffix is libibverbs' provider ABI, which
-    # configure derives from the installed libibverbs, so it always agrees with the other providers
-    # in VERBS_DIR (rdmav34 for every rdma-core in practical use) — not something to pick.
-    VERBS_DIR=/usr/lib/x86_64-linux-gnu/libibverbs
-    rm -f "${VERBS_DIR}"/libbnxt_re-rdmav*.so*
-    BNXT_SO=""
-    for dir in /usr/lib/x86_64-linux-gnu /usr/lib; do
-        for cand in "${dir}"/libbnxt_re-rdmav*.so; do
-            if [ -e "${cand}" ]; then BNXT_SO="${cand}"; break 2; fi
-        done
+    # What the provider builds genuinely cannot do without. Asserted rather than assumed, so a
+    # base image that satisfies neither apt nor these fails here with a readable message instead
+    # of somewhere inside autoconf.
+    # libtoolize, not libtool: autogen.sh runs the former, and an image can carry it without the
+    # /usr/bin/libtool wrapper (rocm/infera:vllm-v0.1.1 does).
+    for tool in gcc make libtoolize autoreconf automake pkg-config; do
+        command -v "${tool}" >/dev/null 2>&1 || { echo "ERROR: ${tool} not found and not installable"; exit 1; }
     done
-    if [ -z "${BNXT_SO}" ]; then
-        echo "ERROR: make install produced no libbnxt_re-rdmav*.so under /usr/lib"
-        exit 1
-    fi
-    cp -fL "${BNXT_SO}" "${VERBS_DIR}/$(basename "${BNXT_SO}")"
-    ls -la "${VERBS_DIR}"/libbnxt_re-rdmav*.so
+    [ -f /usr/include/infiniband/verbs.h ] || { echo "ERROR: libibverbs headers not found and not installable"; exit 1; }
+
+    # ---------------------------------------------------------------------------------------
+    # Userspace RDMA providers ({{ PROVIDERS }})
+    #
+    # Both vendors ship the same shape of autotools tree -- autogen.sh, a configure that picks an
+    # rdma-core compatibility generation by inspecting the installed headers, and a make install
+    # that drops lib<vendor>-rdmav<N>.so plus an /etc/libibverbs.d/<vendor>.driver entry. So the
+    # per-vendor part is just the library name; everything else is one loop. AMD additionally
+    # publishes ionic prebuilt, which short-circuits the compile (see below).
+    #
+    # Whichever way it gets built, the version has to match the host's kernel driver: they share a
+    # private ABI, and libibverbs refuses a device outright when the two disagree --
+    #   libibverbs: Warning: Driver ionic does not support the kernel ABI of 4 (supports 1 to 1)
+    # and the NIC then simply is not in ibv_devinfo, leaving RDMA workloads to fail later and
+    # elsewhere. See "Matching the host driver version" in the README.
+    # ---------------------------------------------------------------------------------------
+    VERBS_DIR=/usr/lib/x86_64-linux-gnu/libibverbs
+    mkdir -p "${VERBS_DIR}"
+    INSTALLED_PROVIDERS=""
+
+    for prov in {{ PROVIDERS }}; do
+        if [ "${prov}" = none ]; then
+            echo "PROVIDERS=none: leaving the base image's own ibverbs providers untouched"
+            continue
+        fi
+        case "${prov}" in
+            bnxt)  prov_lib=bnxt_re; prov_glob='libbnxt_re-*.tar.gz'; prov_deb_glob='' ;;
+            ionic) prov_lib=ionic;   prov_glob='libionic-*.tar.gz';   prov_deb_glob='libionic*.deb' ;;
+            *)     echo "ERROR: unknown provider '${prov}' (expected: ionic, bnxt, none)"; exit 1 ;;
+        esac
+
+        # Where an ionic download for this bundle lands. Bundle-scoped, so a leftover download for
+        # some other AI NIC release cannot be picked up here and then recorded below as if it were
+        # this one -- which would make the image's own rocm-nic-check attest to the wrong thing.
+        # A hand-staged file directly in providers/ still works, for anything fetched by other means.
+        prov_dirs="/root/providers/{{ AINIC_BUNDLE }} /root/providers"
+
+        # AMD publishes ionic both as prebuilt .debs -- the very binary the host runs, and the only
+        # form the bundles matching today's DKMS driver ship at all -- and, for the newest bundles,
+        # as source. Take the .debs when scripts/fetch-libionic.sh staged them: nothing to compile,
+        # and no chance of the rdma-core generation detection below choosing differently than the
+        # vendor did. Everything else falls through to the source build.
+        prov_debs=""
+        if [ -n "${prov_deb_glob}" ]; then
+            for dir in ${prov_dirs}; do
+                for cand in "${dir}"/${prov_deb_glob}; do
+                    [ -e "${cand}" ] && prov_debs="${prov_debs}${prov_debs:+ }${cand}"
+                done
+                [ -n "${prov_debs}" ] && break
+            done
+        fi
+
+        if [ -n "${prov_debs}" ]; then
+            echo "=== Installing provider ${prov_lib} from ${prov_debs} ==="
+            # Keep whatever provider of this name the base image came with, as the source path
+            # below does. Copied, not moved: dpkg is about to overwrite the original in place.
+            for existing in "${VERBS_DIR}/lib${prov_lib}"-rdmav*.so; do
+                if [ -e "${existing}" ] && [ ! -e "${existing}.inbox" ]; then
+                    echo "NOTE: base image already provides $(basename "${existing}"); keeping it as *.inbox"
+                    cp -fL "${existing}" "${existing}.inbox"
+                fi
+            done
+            # An image carrying a hand-built rdma-core has no dpkg record of libibverbs1, so the
+            # dependency cannot be satisfied on paper even though the library is right there.
+            dpkg -i ${prov_debs} || {
+                echo "NOTE: dpkg reported unmet dependencies; retrying with --force-depends" >&2
+                dpkg -i --force-depends ${prov_debs}
+            }
+            prov_version="libionic-$(dpkg-query -W -f='${Version}' libionic1)"
+            prov_dest=""
+            for cand in "${VERBS_DIR}/lib${prov_lib}"-rdmav*.so; do
+                [ -e "${cand}" ] && prov_dest="${cand}"
+            done
+            if [ -z "${prov_dest}" ]; then
+                echo "ERROR: the ${prov_lib} .debs installed no lib${prov_lib}-rdmav*.so in ${VERBS_DIR}"
+                exit 1
+            fi
+            ls -la "${prov_dest}"
+            [ -f "/etc/libibverbs.d/${prov_lib}.driver" ] || echo "WARNING: /etc/libibverbs.d/${prov_lib}.driver missing" >&2
+            INSTALLED_PROVIDERS="${INSTALLED_PROVIDERS}${INSTALLED_PROVIDERS:+ }${prov_version}"
+            continue
+        fi
+
+        prov_tarball=""
+        for dir in ${prov_dirs}; do
+            for cand in "${dir}"/${prov_glob}; do
+                if [ -e "${cand}" ]; then prov_tarball="${cand}"; break 2; fi
+            done
+        done
+        if [ -z "${prov_tarball}" ]; then
+            echo "ERROR: PROVIDERS lists '${prov}' but providers/ holds no ${prov_glob}${prov_deb_glob:+ or ${prov_deb_glob}}"
+            exit 1
+        fi
+
+        # Clean tree + tar flags: the Broadcom tarball ships a dirty build tree (duplicate paths,
+        # foreign uid/gid). Without --no-same-owner, extraction can hit "Operation not permitted";
+        # without a clean dir / --overwrite, retries or hardlink-heavy archives hit "File exists".
+        # Kept as separate statements, not one long && chain: set -e does not fire for a failure
+        # in the middle of an && list, which is how a broken provider install slips through.
+        prov_src="/tmp/provider-${prov}"
+        rm -rf "${prov_src}"
+        mkdir -p "${prov_src}"
+        tar --no-same-owner --no-same-permissions --overwrite -xzf "${prov_tarball}" -C "${prov_src}"
+        # Each tarball holds exactly one top-level directory, named lib<vendor>-<version>; taking
+        # it from the archive rather than from a build arg keeps the version out of every path.
+        prov_top="$(find "${prov_src}" -mindepth 1 -maxdepth 1 -type d | head -1)"
+        if [ -z "${prov_top}" ]; then
+            echo "ERROR: ${prov_tarball} contains no source directory"
+            exit 1
+        fi
+        prov_version="$(basename "${prov_top}")"
+        echo "=== Building ${prov_version} (provider ${prov_lib}) ==="
+        cd "${prov_top}"
+
+        # libionic's generation detection reads infiniband/mad.h; see the apt comment above.
+        if [ "${prov}" = ionic ]; then
+            if [ ! -f /usr/include/infiniband/mad.h ]; then
+                echo "ERROR: /usr/include/infiniband/mad.h is missing (libibmad-dev did not install)."
+                echo "       libionic would silently compile against the wrong rdma-core generation."
+                echo "       Install libibmad-dev in the base image, or drop ionic from PROVIDERS."
+                exit 1
+            fi
+            echo "libionic rdma-core compat generation: $(sh compat/scripts/rcore-detect.sh /usr)"
+        fi
+
+        sh autogen.sh
+        ./configure --prefix=/usr --sysconfdir=/etc
+        make -j$(nproc)
+        make install
+
+        # libibverbs only dlopen()s providers out of its own directory, so the built .so has to be
+        # placed there. --prefix=/usr makes libtool install under plain /usr/lib rather than the
+        # multiarch dir, and the two vendors disagree about where below it: bnxt lands the provider
+        # directly in /usr/lib, ionic in /usr/lib/libibverbs. Search our own prefix before the
+        # multiarch dir so a stale copy in the image cannot win. The -rdmav<N> suffix is libibverbs'
+        # provider ABI, which configure derives from the installed libibverbs, so it always agrees
+        # with the other providers in VERBS_DIR (rdmav34 for every rdma-core in practical use) --
+        # not something to pick.
+        prov_so=""
+        for dir in /usr/lib/libibverbs /usr/lib /usr/lib/x86_64-linux-gnu; do
+            for cand in "${dir}/lib${prov_lib}"-rdmav*.so; do
+                if [ -e "${cand}" ]; then prov_so="${cand}"; break 2; fi
+            done
+        done
+        if [ -z "${prov_so}" ]; then
+            echo "ERROR: make install produced no lib${prov_lib}-rdmav*.so under /usr/lib"
+            exit 1
+        fi
+        prov_dest="${VERBS_DIR}/$(basename "${prov_so}")"
+        if [ "${prov_so}" != "${prov_dest}" ]; then
+            # A base image usually already carries a provider of this name: rdma-core's own
+            # ibverbs-providers has an inbox bnxt_re, and rocm/infera ships AMD's libionic
+            # 54.0-187. Move it aside rather than delete it, so what was displaced stays visible.
+            if [ -e "${prov_dest}" ] && [ ! -e "${prov_dest}.inbox" ]; then
+                echo "NOTE: base image already provides $(basename "${prov_dest}"); keeping it as *.inbox"
+                mv "${prov_dest}" "${prov_dest}.inbox"
+            fi
+            # cp -fL, not a symlink: libionic installs the provider as a link to libionic.so.1.
+            cp -fL "${prov_so}" "${prov_dest}"
+        fi
+        ls -la "${prov_dest}"
+        [ -f "/etc/libibverbs.d/${prov_lib}.driver" ] || echo "WARNING: /etc/libibverbs.d/${prov_lib}.driver missing" >&2
+
+        # ionic also installs libionic.so.1 (its direct-verbs API) and infiniband/ionic_dv.h into
+        # /usr/lib and /usr/include. Those are deliberately left in place, not cleaned up: the ANP
+        # RCCL plugin for the Pensando AI NIC links -lionic against them.
+        INSTALLED_PROVIDERS="${INSTALLED_PROVIDERS}${INSTALLED_PROVIDERS:+ }${prov_version}"
+        cd /tmp
+        rm -rf "${prov_src}"
+    done
+    rm -rf /root/providers
     ldconfig
-    cd /tmp && rm -rf "${BNXT_SRC}" "${BNXT_TARBALL}"
+
+    # Recorded for the run scripts and for after-the-fact debugging: which providers this image
+    # was built with, at which version. They have to match the host's kernel driver -- the two are
+    # a matched pair sharing a private ABI, released together under one version number.
+    #
+    # The ionic package version (54.0-197-1) is not comparable to anything the host
+    # publishes, so the AI NIC bundle it came from is recorded alongside it: that string is what
+    # the host reports as fw_ver, which is what makes an automatic host-vs-image check possible.
+    echo "export ROCM_NIC_PROVIDERS=\"${INSTALLED_PROVIDERS}\"" >> /etc/rocm-nic.env
+    echo "export ROCM_NIC_IONIC_BUNDLE=\"{{ AINIC_BUNDLE }}\"" >> /etc/rocm-nic.env
+    echo "Providers built into this image: ${INSTALLED_PROVIDERS:-none} (AI NIC bundle {{ AINIC_BUNDLE }})"
+    ls -la "${VERBS_DIR}"
+
+    # rocm-nic-check compares the two at run time, on whatever host the image lands on.
+    chmod 0755 /usr/local/bin/rocm-nic-check
 
     # Apptainer %post sandbox may lack /lib/x86_64-linux-gnu; UCX/ROCm linker expects it.
     if [ ! -e /lib/x86_64-linux-gnu/libc.so.6 ] && [ -e /usr/lib/x86_64-linux-gnu/libc.so.6 ]; then

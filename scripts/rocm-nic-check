@@ -1,0 +1,103 @@
+#!/bin/sh
+# Pre-flight check, baked into every base image as /usr/local/bin/rocm-nic-check: does the RDMA
+# provider this image was built with actually match the host it is now running on?
+#
+# Run it inside the container, on a compute node. Apptainer bind-mounts /sys, so the host's kernel
+# driver versions are readable from in here even when libibverbs is already rejecting the devices.
+#
+# It answers two separate questions:
+#   1. Do the versions agree? A provider and its kernel driver are a matched pair sharing a private
+#      ABI. When they differ but the uverbs ABI number happens not to, nothing warns and the damage
+#      is silent -- wrong doorbell layout, garbled RDMA, or just lost bandwidth.
+#   2. Can libibverbs actually open every device the host exposes? This is the ground truth, and it
+#      is what catches an outright ABI mismatch: libibverbs prints
+#          Warning: Driver ionic does not support the kernel ABI of 4 (supports 1 to 1)
+#      and then hides the device, so the workload fails much later in something like ibv_reg_mr.
+#
+# Exit status is 1 on any mismatch, so a launcher can decide whether to continue.
+
+set -u
+
+[ -f /etc/rocm-nic.env ] && . /etc/rocm-nic.env
+
+SYSFS=/sys/class/infiniband
+STATUS=0
+warn() { echo "rocm-nic-check: $*" >&2; STATUS=1; }
+info() { echo "rocm-nic-check: $*"; }
+
+if [ ! -d "${SYSFS}" ] || [ -z "$(ls -A "${SYSFS}" 2>/dev/null)" ]; then
+    info "no RDMA devices on this host; nothing to check"
+    exit 0
+fi
+
+image_bnxt=""
+image_ionic=""
+for p in ${ROCM_NIC_PROVIDERS:-}; do
+    case "${p}" in
+        libbnxt_re-*) image_bnxt="${p#libbnxt_re-}" ;;
+        libionic-*)   image_ionic="${p#libionic-}" ;;
+    esac
+done
+
+if [ -z "${ROCM_NIC_PROVIDERS:-}" ]; then
+    info "image was built with PROVIDERS=none; relying on whatever providers the base image ships"
+else
+    host_bnxt="$(cat /sys/module/bnxt_re/version 2>/dev/null)"
+    if [ -n "${host_bnxt}" ]; then
+        if [ -z "${image_bnxt}" ]; then
+            warn "host runs bnxt_re ${host_bnxt}, image carries no Broadcom provider (rebuild with BNXT=1)"
+        elif [ "${image_bnxt}" != "${host_bnxt}" ]; then
+            warn "bnxt_re MISMATCH: image ${image_bnxt}, host ${host_bnxt}"
+            warn "  rebuild with: make base BNXT_VERSION=${host_bnxt}"
+        else
+            info "bnxt_re ${image_bnxt} matches the host driver"
+        fi
+    fi
+
+    host_ionic_drv="$(cat /sys/module/ionic_rdma/version 2>/dev/null)"
+    if [ -n "${host_ionic_drv}" ]; then
+        host_bundle=""
+        for f in "${SYSFS}"/ionic_*/fw_ver; do
+            [ -r "${f}" ] || continue
+            host_bundle="$(cat "${f}")"
+            break
+        done
+        image_bundle="${ROCM_NIC_IONIC_BUNDLE:-unknown}"
+        if [ -z "${image_ionic}" ]; then
+            warn "host runs ionic_rdma ${host_ionic_drv}, image carries no AI NIC provider"
+            warn "  rebuild with: make base AINIC_BUNDLE=${host_bundle:-<bundle>}"
+        elif [ "${image_bundle}" = unknown ]; then
+            info "ionic provider ${image_ionic}; image records no bundle, host is on ${host_bundle:-?} (driver ${host_ionic_drv})"
+        elif [ "${image_bundle}" != "${host_bundle}" ]; then
+            warn "ionic MISMATCH: image built from AI NIC bundle ${image_bundle}, host runs ${host_bundle} (driver ${host_ionic_drv})"
+            warn "  rebuild with: make base AINIC_BUNDLE=${host_bundle}"
+        else
+            info "ionic bundle ${image_bundle} (${image_ionic}) matches the host"
+        fi
+    fi
+fi
+
+if ! command -v ibv_devinfo >/dev/null 2>&1; then
+    warn "ibv_devinfo not in this image; cannot verify which devices libibverbs can open"
+    exit "${STATUS}"
+fi
+
+# Device names are indented under the "N HCAs found:" header.
+opened="$(ibv_devinfo -l 2>/dev/null | sed -n 's/^[[:space:]][[:space:]]*//p')"
+total=0
+missing=""
+for dev in "${SYSFS}"/*; do
+    name="$(basename "${dev}")"
+    total=$((total + 1))
+    echo "${opened}" | grep -qx "${name}" || missing="${missing} ${name}"
+done
+
+if [ -n "${missing}" ]; then
+    warn "libibverbs cannot open:${missing}"
+    warn "  no provider in this image accepts those devices -- run 'ibv_devinfo -l' to see why."
+    warn "  Until it is fixed they are invisible to RCCL/UCX/ibverbs, which will fail elsewhere."
+else
+    info "all ${total} RDMA device(s) on this host are visible to libibverbs"
+fi
+
+exit "${STATUS}"

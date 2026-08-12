@@ -1,7 +1,7 @@
 # Example: rccl-tests
 
 [rccl-tests](https://github.com/ROCm/rccl-tests) collective-communication benchmarks built on
-top of the repo's `base.sif` (ROCm + libbnxt_re), for multi-node runs over the Broadcom
+top of the repo's `base.sif` (ROCm + userspace RDMA providers), for multi-node runs over the Broadcom
 `bnxt_re` 400G RoCEv2 fabric.
 
 The image builds the **same MPI/UCX stack as the rocHPL example** — **UCX v1.18.0 + OpenMPI

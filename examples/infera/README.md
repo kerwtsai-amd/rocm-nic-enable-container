@@ -20,11 +20,11 @@ VRAM, so the container needs the Broadcom userspace provider that `infera.sif` a
 | `run_apptainer.sh` | Slurm launcher; submits itself, brings up etcd → router → workers, smoke-tests the endpoint, verifies the KV transport, tears down. |
 | `run/bench_client.sh` | Attaches to a stack that is already up and runs `vllm bench serve` against it (see [Benchmark](#benchmark)). |
 | `run/mooncake_topo.py` | Emits a rail-optimized `MC_CUSTOM_TOPO_JSON` so KV registers on each GPU's closest compute rail (see [Fabric notes](#fabric-notes)). |
-| `infera.sif` | The engine image: `rocm/infera:vllm-v0.1.1` + `libbnxt_re`. Not committed. |
+| `infera.sif` | The engine image: `rocm/infera:vllm-v0.1.1` + the repo's RDMA provider layer. Not committed. |
 | `etcd.sif` | The service registry the router and workers coordinate through (`quay.io/coreos/etcd`). Not committed. |
 
 There is no `.def` here: the workload *is* the engine image, so `infera.sif` is built straight
-from the repo's `base-therock.def` provider/rdma layer over `INFERA_IMAGE`, rather than layering
+from the repo's `base.def` provider/rdma layer over `INFERA_IMAGE`, rather than layering
 a workload of our own on `EXAMPLE_BASE`.
 
 ## Build
@@ -32,7 +32,7 @@ a workload of our own on `EXAMPLE_BASE`.
 From the **repo root** — two images, both landing in this directory:
 
 ```bash
-make infera        # -> examples/infera/infera.sif  (rocm/infera:vllm-v0.1.1 + libbnxt_re)
+make infera        # -> examples/infera/infera.sif  (rocm/infera:vllm-v0.1.1 + RDMA providers)
                    #    examples/infera/etcd.sif    (apptainer pull docker://quay.io/coreos/etcd:v3.5.14, ~20 MB)
 ```
 
@@ -134,7 +134,7 @@ so give the job room: `READY_TIMEOUT=2400 TIME=2:00:00`.
 | `TIME` | `1:00:00` | Slurm wall time. |
 | `PORT_BASE` | `20000 + jobid % 10000` | First port of the block the stack uses (etcd, router, workers, Mooncake bootstrap). |
 | `INFERA_KV_RAILS` | validated 8-rail map | GPU→NIC mapping for `MODE=pd`, in physical GPU order. |
-| `INFERA_SIF` / `ETCD_SIF` | this dir | Override image paths. `INFERA_SIF` may point at a stock `apptainer pull docker://rocm/infera:…` image; only `MODE=pd` needs the `libbnxt_re` layer. |
+| `INFERA_SIF` / `ETCD_SIF` | this dir | Override image paths. `INFERA_SIF` may point at a stock `apptainer pull docker://rocm/infera:…` image; only `MODE=pd` needs the RDMA provider layer. |
 
 ## Benchmark
 
@@ -249,7 +249,7 @@ overrides the image — a host `openai` package produced
 **`HIP_PATH` in the engine image is stale.** `rocm/infera:vllm-v0.1.1` ships ROCm 7.2.3 but sets
 `HIP_PATH=/opt/rocm-7.2.0`, which does not exist in the image. `hipconfig` reports no version,
 AITER (on by default in Infera) does `int('')` on it, and vLLM dies in config validation with
-`ValueError: invalid literal for int() with base 10: ''`. `base-therock.def` repairs any
+`ValueError: invalid literal for int() with base 10: ''`. `base.def` repairs any
 non-resolving `HIP_PATH` at build time and the launcher repeats the fix at runtime, so a stock
 `apptainer pull docker://rocm/infera:...` image works too.
 

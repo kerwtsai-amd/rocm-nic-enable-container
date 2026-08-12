@@ -142,6 +142,11 @@ if [[ -r /usr/share/libdrm/amdgpu.ids ]]; then
   APPTAINER_BIND_LIBDRM=( -B "/usr/share/libdrm:/opt/amdgpu/share/libdrm" )
 fi
 
+# Pre-flight: is the image's RDMA provider the one this host's kernel driver expects? A mismatch
+# hides the NICs from libibverbs, which surfaces much later as an unrelated-looking failure or as
+# RCCL quietly falling back to TCP. Warn and continue; the guard keeps it quiet on older images.
+apptainer exec "${SIF}" sh -c 'command -v rocm-nic-check >/dev/null && rocm-nic-check' || true
+
 srun --mpi="${SRUN_MPI}" --chdir="${RESULTS_DIR}" apptainer exec --writable-tmpfs --rocm \
   --pwd "${RESULTS_DIR}" \
   "${APPTAINER_BIND_LIBDRM[@]}" \

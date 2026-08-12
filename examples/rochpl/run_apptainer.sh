@@ -11,8 +11,9 @@
 #SBATCH -t 4:00:00
 #
 # Open MPI 5 + Slurm: PMIx for world size (SRUN_MPI=pmix); --mpi=pmi2 alone yields singletons.
-# RoCE/UCX: force pml ucx and keep btl to self,vader (intra-node); UCX drives bnxt_re for multi-node.
-# The per-rank bnxt_re UCX_NET_DEVICES is set by gpu_affinity_wrapper.sh (do NOT force ethernet).
+# RoCE/UCX: force pml ucx and keep btl to self,vader (intra-node); UCX drives the RoCE NICs for
+# multi-node. The per-rank UCX_NET_DEVICES is set by gpu_affinity_wrapper.sh, which discovers each
+# rank's closest NIC from sysfs (do NOT force ethernet).
 # rocHPL usage: run_rochpl -P <p> -Q <q> {-N <n> --NB <nb> | -i <HPL.dat>}  (P*Q must equal ranks).
 #
 # Usage: ./run_apptainer.sh   (creates logs/run_<timestamp>/{logs,results} then submits itself)
@@ -101,7 +102,7 @@ cd "${RESULTS_DIR}"
 TPN_RAW="${SLURM_NTASKS_PER_NODE:-8}"
 TPN=$(echo "${TPN_RAW}" | sed -r 's/^([^.]+).*$/\1/; s/^[^0-9]*([0-9]+).*$/\1/')
 
-# GPU/NIC affinity wrapper (pins one GPU per rank + closest bnxt_re NIC). Bound into container.
+# GPU/NIC affinity wrapper (pins one GPU per rank + its closest RDMA NIC). Bound into container.
 AFF_HOST="${REPO}/run/gpu_affinity_wrapper.sh"
 AFF="/opt/gpu_affinity_wrapper.sh"
 ROCHPL_BIN="/opt/rochpl-src/build/run_rochpl"
@@ -137,6 +138,11 @@ APPTAINER_BIND_LIBDRM=()
 if [[ -r /usr/share/libdrm/amdgpu.ids ]]; then
   APPTAINER_BIND_LIBDRM=( -B "/usr/share/libdrm:/opt/amdgpu/share/libdrm" )
 fi
+
+# Pre-flight: is the image's RDMA provider the one this host's kernel driver expects? A mismatch
+# hides the NICs from libibverbs, so UCX silently falls back to TCP and the score collapses.
+# Warn and continue; the guard keeps it quiet on older images.
+apptainer exec "${SIF}" sh -c 'command -v rocm-nic-check >/dev/null && rocm-nic-check' || true
 
 # rocHPL prints its results table (WR... lines) to stdout with no auto output file;
 # tee the full srun stdout+stderr into results/HPL.out so the score is captured.

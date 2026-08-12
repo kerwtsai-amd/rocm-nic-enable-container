@@ -4,13 +4,14 @@ From: {{ BASE_IMAGE }}
 %arguments
     BASE_IMAGE=base.sif
 
-# TransferBench example, built ON TOP of a clean base .sif (ROCm + libbnxt_re).
+# TransferBench example, built ON TOP of a clean base .sif (ROCm + userspace RDMA providers).
 # BASE_IMAGE is resolved relative to the build working directory — build from the repo root
-# (the Makefile does this):  make transferbench   /   make transferbench EXAMPLE_BASE=base-therock.sif
+# (the Makefile does this):  make transferbench   /   make transferbench EXAMPLE_BASE=base-rocm72.sif
 #
 # TransferBench dlopen()s libibverbs at runtime (it does NOT link -libverbs at build time), so
-# its NIC/RDMA executor auto-enables whenever the base image's libbnxt_re provider is present.
-# That is what lets the `a2a_n` preset drive nearest-NIC RDMA over the Broadcom bnxt_re fabric.
+# its NIC/RDMA executor auto-enables whenever a provider in the base image matches the host's NIC
+# (libionic for Pensando, libbnxt_re for Broadcom). That is what lets the `a2a_n` preset drive
+# nearest-NIC RDMA, on either fabric, with nothing example-specific to configure.
 
 %environment
     export ROCM_ROOT=/opt/rocm
