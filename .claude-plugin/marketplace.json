@@ -1,0 +1,15 @@
+{
+  "$schema": "https://code.claude.com/schemas/marketplace.json",
+  "name": "rocm-nic-container",
+  "owner": {
+    "name": "Kerwin Tsai",
+    "url": "https://github.com/kerwtsai-amd/rocm-nic-enable-container"
+  },
+  "plugins": [
+    {
+      "name": "rocm-nic-container",
+      "source": "./",
+      "description": "Skills for building ROCm containers with a vendor userspace RoCE provider and running the repo's RDMA benchmarks and Infera serving examples"
+    }
+  ]
+}

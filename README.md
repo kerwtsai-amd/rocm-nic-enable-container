@@ -202,7 +202,7 @@ Cursor loads them in this workspace already, through the `.cursor/skills/` symli
 
 ```bash
 # Claude Code
-/plugin marketplace add kerwtsai-amd/rocm-bnxt-container
+/plugin marketplace add kerwtsai-amd/rocm-nic-enable-container
 /plugin install rocm-nic-container@rocm-nic-container
 
 # any other agent — copy the folders into its skills directory

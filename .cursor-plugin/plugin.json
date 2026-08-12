@@ -1,0 +1,10 @@
+{
+  "name": "rocm-nic-container",
+  "version": "1.0.0",
+  "description": "Skills for the ROCm NIC Enabled Container repo: building Apptainer base images that add a vendor userspace RoCE provider (libionic / libbnxt_re) on top of ROCm, keeping it matched to the host kernel driver, and running the rccl-tests / rocHPL / TransferBench / Infera examples over a 400G RoCEv2 fabric",
+  "author": {
+    "name": "Kerwin Tsai",
+    "url": "https://github.com/kerwtsai-amd/rocm-nic-enable-container"
+  },
+  "keywords": ["rocm", "apptainer", "singularity", "roce", "rocev2", "rdma", "bnxt_re", "libbnxt_re", "ionic", "libionic", "pensando", "broadcom", "rccl", "rochpl", "transferbench", "infera", "vllm", "mooncake", "mi300x", "mi355x", "slurm", "hpc"]
+}

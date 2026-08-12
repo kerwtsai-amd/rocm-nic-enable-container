@@ -1,0 +1,9 @@
+{
+  "name": "rocm-nic-container",
+  "description": "Skills for the ROCm NIC Enabled Container repo: building Apptainer base images that add a vendor userspace RoCE provider (libionic / libbnxt_re) on top of ROCm, keeping it matched to the host kernel driver, and running the rccl-tests / rocHPL / TransferBench / Infera examples over a 400G RoCEv2 fabric",
+  "version": "1.0.0",
+  "author": {
+    "name": "Kerwin Tsai",
+    "url": "https://github.com/kerwtsai-amd/rocm-nic-enable-container"
+  }
+}
