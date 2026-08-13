@@ -132,6 +132,7 @@ From: {{ BASE_IMAGE }}
     make MPI=1 MPI_HOME=/opt/openmpi NCCL_HOME=/opt/rccl HIP_HOME=/opt/rocm -j$(nproc)
     mkdir -p /opt/rccl-tests
     cp -a build /opt/rccl-tests/
+    cd /opt/rccl-tests
     rm -rf "${ROCM_SYSTEMS_SRC}"
     test -x /opt/rccl-tests/build/all_reduce_perf || { echo "ERROR: rccl-tests build failed"; exit 1; }
 
