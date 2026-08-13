@@ -3,6 +3,7 @@ From: {{ BASE_IMAGE }}
 
 %arguments
     BASE_IMAGE=base.sif
+    ROCM_SYSTEMS_REF=therock-7.14
 
 # rccl-tests example, built ON TOP of a clean base .sif (ROCm + RDMA providers + rdma/ibverbs).
 # BASE_IMAGE is resolved relative to the build working directory — build from the repo root
@@ -11,6 +12,9 @@ From: {{ BASE_IMAGE }}
 # Builds the SAME MPI/UCX stack as the rocHPL image: UCX v1.18.0 + OpenMPI v5.0.7, plus a
 # pinned self-built RCCL and rccl-tests linked against them. UCX carries only the MPI bootstrap;
 # the collective traffic goes through RCCL's own IB verbs net plugin (NCCL_IB_*) over bnxt_re.
+#
+# RCCL and rccl-tests both come from the ROCm/rocm-systems super-repo at ROCM_SYSTEMS_REF; the
+# standalone ROCm/rccl and ROCm/rccl-tests repos are deprecated (see the %post comment).
 
 %environment
     export ROCM_ROOT=/opt/rocm
@@ -69,13 +73,36 @@ From: {{ BASE_IMAGE }}
     ldconfig
     export PATH="/opt/openmpi/bin:${PATH}"
 
+    # RCCL and rccl-tests come from the ROCm/rocm-systems super-repo, tag {{ ROCM_SYSTEMS_REF }}.
+    # The standalone ROCm/rccl and ROCm/rccl-tests repos are deprecated ("Moved to ROCm/rocm-systems
+    # repo") and their default branch is now the frozen develop_deprecated, which cannot build
+    # against a TheRock-era ROCm at all: its CMakeLists reads the ROCm version from
+    # ${ROCM_PATH}/.info/version only, while rocm/dev-ubuntu-24.04:7.14.0-full keeps it at
+    # /opt/rocm/core/.info/version (core is an alternatives symlink, for side-by-side ROCm). The
+    # file(READ) then fails, ROCM_VERSION stays empty, the "ROCm >= 7.11 -> use amd-smi" gate never
+    # fires, and the build falls back to rocm_smi -- whose CMake config pkg-config's a libdrm the
+    # image does not carry, so configure dies before a single file is compiled. The super-repo
+    # version looks in both locations and links amd_smi.
+    #
+    # The ref is a build arg because it has to suit the base image: therock-7.14 matches base.sif
+    # (ROCm 7.14); with EXAMPLE_BASE=base-rocm72.sif pass a matching 7.2 ref alongside it.
+    #
+    # Blobless + sparse checkout: the super-repo carries every ROCm systems project over ~85k
+    # commits, and we want two directories out of it (~20 MB rather than several GB).
+    ROCM_SYSTEMS_SRC=/tmp/rocm-systems
+    rm -rf "${ROCM_SYSTEMS_SRC}"
+    git clone --depth 1 --filter=blob:none --sparse --branch "{{ ROCM_SYSTEMS_REF }}" \
+        https://github.com/ROCm/rocm-systems.git "${ROCM_SYSTEMS_SRC}"
+    cd "${ROCM_SYSTEMS_SRC}"
+    git sparse-checkout set projects/rccl projects/rccl-tests
+    test -f projects/rccl/install.sh && test -f projects/rccl-tests/Makefile \
+        || { echo "ERROR: rocm-systems {{ ROCM_SYSTEMS_REF }} has no projects/rccl(-tests)"; exit 1; }
+
     # RCCL from source -> /opt/rccl (gfx942 = MI300X, gfx950 = MI355X). ROCm-complete already
     # ships an RCCL, but we package an explicit, self-built one so the version is pinned and
     # rccl-tests links against a known library. install.sh builds + installs to --prefix.
-    mkdir -p /opt/rccl-src
-    cd /opt/rccl-src
-    git clone --depth 1 https://github.com/ROCm/rccl.git . \
-    && ./install.sh \
+    cd "${ROCM_SYSTEMS_SRC}/projects/rccl"
+    ./install.sh \
         --prefix=/opt/rccl \
         --amdgpu_targets="gfx942;gfx950" \
         -j$(nproc)
@@ -95,15 +122,17 @@ From: {{ BASE_IMAGE }}
     fi
     echo "/opt/rccl/lib" > /etc/ld.so.conf.d/rccl.conf
     ldconfig
-    rm -rf /opt/rccl-src
 
     # rccl-tests -> /opt/rccl-tests/build (all_reduce_perf, all_gather_perf, alltoall_perf,
     # broadcast_perf, reduce_scatter_perf, ...). Built with MPI so ranks span multiple nodes,
     # linked against the RCCL we just built (NCCL_HOME=/opt/rccl).
+    # Built inside the checkout, because its Makefile stamps the binaries with the git revision it
+    # was built from; only the build directory is copied out, leaving no source tree in the image.
+    cd "${ROCM_SYSTEMS_SRC}/projects/rccl-tests"
+    make MPI=1 MPI_HOME=/opt/openmpi NCCL_HOME=/opt/rccl HIP_HOME=/opt/rocm -j$(nproc)
     mkdir -p /opt/rccl-tests
-    cd /opt/rccl-tests
-    git clone --depth 1 https://github.com/ROCm/rccl-tests.git . \
-    && make MPI=1 MPI_HOME=/opt/openmpi NCCL_HOME=/opt/rccl HIP_HOME=/opt/rocm -j$(nproc)
+    cp -a build /opt/rccl-tests/
+    rm -rf "${ROCM_SYSTEMS_SRC}"
     test -x /opt/rccl-tests/build/all_reduce_perf || { echo "ERROR: rccl-tests build failed"; exit 1; }
 
     # Fail loudly if the perf binary did not actually link RCCL + MPI.

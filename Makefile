@@ -82,6 +82,10 @@ TB_SIF     := examples/transferbench/transferbench.sif
 TB_DEF     := examples/transferbench/transferbench.def
 RCCL_SIF   := examples/rccl-tests/rccl-tests.sif
 RCCL_DEF   := examples/rccl-tests/rccl-tests.def
+# RCCL and rccl-tests now live in the ROCm/rocm-systems super-repo (the standalone ROCm/rccl and
+# ROCm/rccl-tests repos are deprecated and frozen). The ref has to suit the base image's ROCm:
+# therock-7.14 is the ROCm 7.14 snapshot, i.e. base.sif. Override alongside EXAMPLE_BASE.
+ROCM_SYSTEMS_REF ?= therock-7.14
 
 # The infera example is the one whose workload *is* the engine image: there is nothing of ours to
 # layer on top, so infera.sif is built straight from base.def (the same provider/rdma layer as the
@@ -170,7 +174,8 @@ rccl-tests: $(RCCL_SIF)
 
 $(RCCL_SIF): $(RCCL_DEF) $(EXAMPLE_BASE)
 	@mkdir -p "$(APPTAINER_TMPDIR)"
-	$(APPTAINER) build --build-arg BASE_IMAGE=$(EXAMPLE_BASE) --force $(RCCL_SIF) $(RCCL_DEF)
+	$(APPTAINER) build --build-arg BASE_IMAGE=$(EXAMPLE_BASE) \
+	    --build-arg ROCM_SYSTEMS_REF=$(ROCM_SYSTEMS_REF) --force $(RCCL_SIF) $(RCCL_DEF)
 
 # Not part of `make examples`: it pulls its own 12 GB engine image rather than stacking on
 # EXAMPLE_BASE, so it is opt-in.

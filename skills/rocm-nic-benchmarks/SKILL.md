@@ -74,10 +74,10 @@ pick the `.dat` matching the node count (`P`/`Q` override it). The score is the 
 `WR...` line in `results/HPL.out`.
 
 Sizing: rocHPL weak-scales, the matrix must fit aggregate HBM, so `N ~ sqrt(total GPU memory)`
-and a multiple of `NB=640`. The bundled `.dat` files sit at ~70–80% of HBM — MI300X (192 GB):
-`444160` 1N, `628480` 2N, `888960` 4N, `1088640` 6N; MI355X (288 GB): `544000`, `769920`,
-`1088640`, `1333120`. Grow `N` for a higher score, leaving workspace headroom and keeping the grid
-as square as possible.
+and a multiple of `NB`. MI300X (192 GB) uses `NB=640` at ~70–80% of HBM: `444160` 1N, `628480` 2N,
+`888960` 4N, `1088640` 6N. MI355X (288 GB) uses `NB=1024` off the measured-best 1N point `540672`,
+scaled by `sqrt(NODES)`: `764928` 2N, `1081344` 4N, `1324032` 6N. Grow `N` for a higher score,
+leaving workspace headroom and keeping the grid as square as possible.
 
 `run/gpu_affinity_wrapper.sh` pins each rank's GPU to the NIC under the same PCIe switch, read
 from sysfs at launch, so it works on both fabrics with no table to maintain (device names follow

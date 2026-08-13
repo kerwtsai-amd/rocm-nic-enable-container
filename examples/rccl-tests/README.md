@@ -1,13 +1,21 @@
 # Example: rccl-tests
 
-[rccl-tests](https://github.com/ROCm/rccl-tests) collective-communication benchmarks built on
-top of the repo's `base.sif` (ROCm + userspace RDMA providers), for multi-node runs over the Broadcom
-`bnxt_re` 400G RoCEv2 fabric.
+[rccl-tests](https://github.com/ROCm/rocm-systems/tree/develop/projects/rccl-tests)
+collective-communication benchmarks built on top of the repo's `base.sif` (ROCm + userspace RDMA
+providers), for multi-node runs over the Broadcom `bnxt_re` 400G RoCEv2 fabric.
 
 The image builds the **same MPI/UCX stack as the rocHPL example** — **UCX v1.18.0 + OpenMPI
 v5.0.7** — plus a pinned self-built **RCCL**, then builds rccl-tests against them. UCX only
 carries the small MPI bootstrap; the collective traffic goes through RCCL's own IB verbs net
 plugin (`NCCL_IB_*`) over `bnxt_re`.
+
+Both RCCL and rccl-tests are taken from the [ROCm/rocm-systems](https://github.com/ROCm/rocm-systems)
+super-repo (a blobless sparse checkout of `projects/rccl` and `projects/rccl-tests`), at the tag
+named by `ROCM_SYSTEMS_REF`, default `therock-7.14` to match `base.sif`. The standalone
+`ROCm/rccl` and `ROCm/rccl-tests` repos are deprecated and their default branch
+(`develop_deprecated`) no longer configures against ROCm 7.14 — it looks for the ROCm version in
+`/opt/rocm/.info/version`, which TheRock-era images keep at `/opt/rocm/core/.info/version`, and
+then falls back to a `rocm_smi` path that needs a `libdrm` the image does not carry.
 
 ## Files
 
@@ -23,6 +31,8 @@ From the **repo root** (so `From: base.sif` resolves):
 
 ```bash
 make base && make rccl-tests         # -> examples/rccl-tests/rccl-tests.sif
+
+make rccl-tests ROCM_SYSTEMS_REF=develop   # build RCCL/rccl-tests from a different super-repo ref
 ```
 
 ## Run
