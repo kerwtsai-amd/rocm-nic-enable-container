@@ -3,7 +3,7 @@ From: {{ BASE_IMAGE }}
 
 %arguments
     BASE_IMAGE=rocm/dev-ubuntu-24.04:7.14.0-full
-    PROVIDERS=ionic
+    PROVIDERS=none
     AINIC_BUNDLE=unknown
 
 # Single template for every base image: a swappable ROCm BASE_IMAGE plus one or more userspace
@@ -22,9 +22,16 @@ From: {{ BASE_IMAGE }}
 # PROVIDERS names which vendors to install — "ionic" (AMD Pensando Pollara AI NIC), "bnxt"
 # (Broadcom NetXtreme/Thor2), both, or "none". They coexist without conflict: libibverbs dlopen()s
 # one provider per device out of its own directory, so an image carrying both simply works on
-# either fabric. Default is ionic alone because AMD publishes it openly, while Broadcom's is
-# proprietary and has to be staged by hand. Whichever ends up in the image, `rocm-nic-check` inside
-# it compares the result against the host's kernel drivers at run time.
+# either fabric.
+#
+# The default is "none", because a provider compiled in here is pinned to one host driver version
+# and the host can simply hand over its own: the example launchers bind it in at run time
+# (scripts/nic-host-binds.sh), which matches the driver by construction and survives a driver
+# update on the host. Naming a vendor here is for the case that cannot cover — a node that has the
+# NIC but never had the vendor's userspace package installed, which is common for ionic, where
+# libionic1 ships separately from the ionic_rdma driver. The two compose: a bind lands on the same
+# filename and simply shadows what was built in. Either way `rocm-nic-check` reports which provider
+# is actually in play, and whether it agrees with the host's kernel driver.
 #
 # The two things that genuinely differ between base images:
 #   * Where ROCm lives — dev-ubuntu-24.04 installs it as apt packages into /opt/rocm, while the

@@ -222,6 +222,19 @@ fi
 GPU_ARGS=()
 if [[ "${APPTAINER_ROCM:-1}" == "1" ]]; then GPU_ARGS=( --rocm ); fi
 
+# The same idea for the NIC: the host's own userspace RDMA provider, bound over the image's when
+# this node has one installed, so the provider and the kernel driver it shares a private ABI with
+# cannot disagree (see scripts/nic-host-binds.sh). Empty on a host without one, and the image's own
+# provider is used unchanged; ROCM_NIC_BIND=off forces that. Passed to the steps running the engine
+# image, not to etcd -- that one is distroless and has no use for RDMA.
+NIC_ARGS=()
+NIC_BINDS_SH="${NIC_BINDS_SH:-${REPO}/../../scripts/nic-host-binds.sh}"
+if [[ -r "${NIC_BINDS_SH}" ]]; then
+  read -r -a NIC_ARGS <<< "$(bash "${NIC_BINDS_SH}")"
+else
+  echo "NOTE: ${NIC_BINDS_SH} not found; using the RDMA provider built into the image" >&2
+fi
+
 # Common env for anything running infera inside the container. Caches go to the run dir:
 # the image is read-only and --writable-tmpfs is too small for a torch/triton compile cache.
 #
@@ -416,10 +429,12 @@ wait_workers() { # wait_workers <count> <timeout>
   return 1
 }
 
-# Pre-flight: is the engine image's RDMA provider the one this host's kernel driver expects? A
-# mismatch hides the NICs from libibverbs, and Mooncake then cannot move the KV cache P->D over
-# RoCE. Warn and continue; the guard keeps it quiet on older images.
-apptainer exec "${SIF}" sh -c 'command -v rocm-nic-check >/dev/null && rocm-nic-check' || true
+# Pre-flight: is the RDMA provider in play the one this host's kernel driver expects? A mismatch
+# hides the NICs from libibverbs, and Mooncake then cannot move the KV cache P->D over RoCE. Run
+# with the binds above, so it reports what the workers will actually load. Warn and continue; the
+# guard keeps it quiet on older images.
+apptainer exec "${NIC_ARGS[@]}" "${SIF}" \
+  sh -c 'command -v rocm-nic-check >/dev/null && rocm-nic-check' || true
 
 # --- 1. etcd (node 0) -----------------------------------------------------
 # The registry every server and worker coordinates through. Advertised on the management IP,
@@ -440,7 +455,7 @@ wait_http "http://${ETCD_ENDPOINT}/health" 120 "etcd"
 # Holds the router, not the model. The three transport flags are the no-broker path: etcd
 # discovery instead of the k8s API, plain HTTP instead of NATS. Every worker repeats them.
 echo "--- starting router on ${NODE0} ---"
-launch "${NODE0}" "${LOG_DIR}/router.log" "${SIF}" -- /bin/bash -c "$(cat <<EOF
+launch "${NODE0}" "${LOG_DIR}/router.log" "${SIF}" "${NIC_ARGS[@]}" -- /bin/bash -c "$(cat <<EOF
 set -e
 $(common_env router)
 exec python3 -m infera.server \
@@ -465,7 +480,7 @@ if [[ "${MODE}" == "mixed" ]]; then
     log="${LOG_DIR}/worker${w}.log"
     WORKER_LOGS+=("${log}")
     echo "--- starting worker ${w} on ${NODE0} (GPU ${gpus}, port ${port}) ---"
-    launch "${NODE0}" "${log}" "${SIF}" "${GPU_ARGS[@]}" -- /bin/bash -c "$(cat <<EOF
+    launch "${NODE0}" "${log}" "${SIF}" "${GPU_ARGS[@]}" "${NIC_ARGS[@]}" -- /bin/bash -c "$(cat <<EOF
 set -e
 $(common_env "worker${w}")
 export HIP_VISIBLE_DEVICES='${gpus}'
@@ -490,7 +505,7 @@ else
     log="${LOG_DIR}/${role_lc}.log"
     WORKER_LOGS+=("${log}")
     echo "--- starting ${role} worker on ${node} (${ip}, GPU ${gpus}, port ${port}) ---"
-    launch "${node}" "${log}" "${SIF}" "${GPU_ARGS[@]}" -- /bin/bash -c "$(cat <<EOF
+    launch "${node}" "${log}" "${SIF}" "${GPU_ARGS[@]}" "${NIC_ARGS[@]}" -- /bin/bash -c "$(cat <<EOF
 set -e
 $(common_env "${role_lc}")
 ${PD_RDMA_ENV}

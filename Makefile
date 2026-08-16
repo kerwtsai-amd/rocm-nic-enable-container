@@ -1,6 +1,6 @@
 # ROCm NIC container — build the clean base image, then example images on top of it.
 #
-#   make base            # build base.sif  (ROCm 7.14.0 "-full" + RDMA providers)
+#   make base            # build base.sif  (ROCm 7.14.0 "-full" + the RDMA/build layer)
 #   make base-rocm72     # build base-rocm72.sif   (same, on the older ROCm 7.2 "-complete")
 #   make base-vllm       # build base-vllm.sif     (same, on the ROCm 7.14 vLLM image)
 #   make base-sglang     # build base-sglang.sif   (same, on the ROCm 7.14 SGLang image)
@@ -12,12 +12,17 @@
 #   make clean           # remove built *.sif images
 #
 # Notes
-#   * PROVIDERS picks which userspace RDMA providers get compiled into the base images. They
-#     coexist, so an image can carry both and work on either fabric:
-#         make base                        # ionic only (AMD Pensando Pollara AI NIC)
-#         make base BNXT=1                 # ionic + bnxt (adds Broadcom NetXtreme/Thor2)
-#         make base PROVIDERS=bnxt         # bnxt only
-#         make base PROVIDERS=none         # neither; keep whatever the base image ships
+#   * PROVIDERS picks which userspace RDMA providers get compiled into the base images. The
+#     default is none: the example launchers bind the host's own provider into the container at
+#     run time (scripts/nic-host-binds.sh), which matches the host's kernel driver by construction
+#     and needs no rebuild when that driver moves. Build one in when the image also has to work on
+#     a node that has the NIC but not the vendor's userspace package -- common for ionic, where
+#     libionic1 ships separately from the ionic_rdma driver. They coexist, so an image can carry
+#     both and work on either fabric:
+#         make base                        # nothing built in; the host supplies the provider
+#         make base PROVIDERS=ionic        # ionic only (AMD Pensando Pollara AI NIC)
+#         make base PROVIDERS=bnxt         # bnxt only (Broadcom NetXtreme/Thor2)
+#         make base PROVIDERS="ionic bnxt" # both, or `make base PROVIDERS=ionic BNXT=1`
 #     ionic is fetched automatically; the Broadcom tarball is proprietary and has to be dropped
 #     into providers/ by hand (see README).
 #   * Example .def files use `Bootstrap: localimage` / `From: {{ BASE_IMAGE }}`; that path is
@@ -31,11 +36,17 @@ APPTAINER        ?= apptainer
 APPTAINER_TMPDIR ?= /tmp/apptainer-build-$(USER)
 export APPTAINER_TMPDIR
 
-# Userspace RDMA providers compiled into every base image. BNXT=1 is sugar for appending bnxt to
-# whatever PROVIDERS already names, since that is the common "support both vendors" case.
-PROVIDERS ?= ionic
+# Userspace RDMA providers compiled into every base image, "none" by default -- see the note above
+# on why the host's own copy is usually the better source. BNXT=1 is sugar for appending bnxt to
+# whatever PROVIDERS already names, since that is the common "support both vendors" case; it drops
+# the "none" placeholder rather than leaving a contradictory "none bnxt".
+#
+# `override` so that BNXT=1 still appends when PROVIDERS was given on the command line: a
+# command-line variable otherwise wins over every assignment in the makefile, and
+# `make base PROVIDERS=ionic BNXT=1` would silently build ionic alone.
+PROVIDERS ?= none
 ifeq ($(BNXT),1)
-  PROVIDERS := $(filter-out bnxt,$(PROVIDERS)) bnxt
+  override PROVIDERS := $(strip $(filter-out none bnxt,$(PROVIDERS)) bnxt)
 endif
 
 PROVIDER_DIR   := providers
@@ -103,6 +114,8 @@ help:
 	@echo "Targets: base | base-rocm72 | base-vllm | base-sglang"
 	@echo "         rochpl | transferbench | rccl-tests | infera | examples | all | clean"
 	@echo "  PROVIDERS=$(PROVIDERS)  (ionic and/or bnxt, or none; BNXT=1 appends bnxt)"
+	@echo "    none   nothing built in; the launchers bind the host's own provider at run time"
+	@echo "           (scripts/nic-host-binds.sh --report says what this host would supply)"
 	@echo "    ionic  AINIC_BUNDLE=$(AINIC_BUNDLE) $(if $(HOST_AINIC_BUNDLE),(detected on this host),(default; no AI NIC here))"
 	@echo "           fetched into $(PROVIDER_DIR)/ as a prebuilt .deb for $(AINIC_CODENAME)"
 	@echo "    bnxt   BNXT_VERSION=$(BNXT_VERSION) $(if $(HOST_BNXT_VERSION),(detected on this host),(default; no Broadcom NIC here))"

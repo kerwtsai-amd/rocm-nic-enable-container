@@ -33,7 +33,9 @@ Every launcher is one script in two modes: run it plainly and it creates
 exported; inside the allocation it runs the workload. A direct `sbatch run_apptainer.sh` also
 works — the script falls back to `SLURM_SUBMIT_DIR`, because `BASH_SOURCE` then points at Slurm's
 spool copy. All configuration is environment variables, never flags. `rocm-nic-check` runs as a
-preflight and warns without aborting.
+preflight and warns without aborting. Before it, each launcher calls `scripts/nic-host-binds.sh`
+and adds the result to every `apptainer exec`: the host's own RDMA provider bound over the image's
+where the node has one, nothing where it does not (`ROCM_NIC_BIND=off` to force the image's).
 
 ```bash
 cd examples/rccl-tests && ./run/rccl_2n.sh          # wrappers just set NODES= and exec the launcher
@@ -124,7 +126,7 @@ fabric problem.
    `--build-arg BASE_IMAGE=$(EXAMPLE_BASE)`, and an entry in `examples:` — unless it pulls its own
    large image, which is why `infera` is opt-in.
 3. `examples/<name>/run_apptainer.sh` following the convention above: env-var knobs with
-   `${VAR:-default}`, the self-submit block, the `rocm-nic-check` preflight, results teed into
-   `results/`.
+   `${VAR:-default}`, the self-submit block, the `nic-host-binds.sh` bind array and the
+   `rocm-nic-check` preflight, results teed into `results/`.
 4. `examples/<name>/README.md` with the Files / Build / Run / env-var table / Output sections the
    other examples use, and a row in the repo README's example table.

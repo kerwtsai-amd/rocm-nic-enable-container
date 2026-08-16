@@ -163,4 +163,4 @@ if either is wrong, writing the verdict to `results/pd_transport.txt`:
 | Log line | Meaning |
 | --- | --- |
 | `installTransport, type=rdma` | RDMA installed. Must be the only transport; a `type=tcp` alongside means part of the KV went over sockets. |
-| `Topology discovery complete. Found 0 HCAs` | Mooncake saw no RDMA device — provider missing or the NIC filter matched nothing, so everything fell back to TCP. |
+| `Topology discovery complete. Found 0 HCAs` | Mooncake saw no RDMA device — provider missing or the NIC filter matched nothing, so everything fell back to TCP. Check the launcher's `rocm-nic-check` preflight first; it says whether the provider in play came from the image or was bound in from the host (`scripts/nic-host-binds.sh`). |

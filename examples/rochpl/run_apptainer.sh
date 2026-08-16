@@ -139,10 +139,26 @@ if [[ -r /usr/share/libdrm/amdgpu.ids ]]; then
   APPTAINER_BIND_LIBDRM=( -B "/usr/share/libdrm:/opt/amdgpu/share/libdrm" )
 fi
 
-# Pre-flight: is the image's RDMA provider the one this host's kernel driver expects? A mismatch
-# hides the NICs from libibverbs, so UCX silently falls back to TCP and the score collapses.
-# Warn and continue; the guard keeps it quiet on older images.
-apptainer exec "${SIF}" sh -c 'command -v rocm-nic-check >/dev/null && rocm-nic-check' || true
+# The host's own userspace RDMA provider, bound over the image's when this node has one installed,
+# so the provider and the kernel driver it shares a private ABI with cannot disagree (see
+# scripts/nic-host-binds.sh). Empty on a host without one, and the image's own provider is then
+# used unchanged; ROCM_NIC_BIND=off forces that. Resolved here rather than at submit time because
+# the login node usually has no NIC -- and once, on this node, which assumes the homogeneous
+# partition a multi-node job needs anyway.
+APPTAINER_BIND_NIC=()
+NIC_BINDS_SH="${NIC_BINDS_SH:-${REPO}/../../scripts/nic-host-binds.sh}"
+if [[ -r "${NIC_BINDS_SH}" ]]; then
+  read -r -a APPTAINER_BIND_NIC <<< "$(bash "${NIC_BINDS_SH}")"
+else
+  echo "NOTE: ${NIC_BINDS_SH} not found; using the RDMA provider built into the image" >&2
+fi
+
+# Pre-flight: is the RDMA provider in play the one this host's kernel driver expects? A mismatch
+# hides the NICs from libibverbs, so UCX silently falls back to TCP and the score collapses. Run
+# with the binds above, so it reports what the ranks will actually load. Warn and continue; the
+# guard keeps it quiet on older images.
+apptainer exec "${APPTAINER_BIND_NIC[@]}" "${SIF}" \
+  sh -c 'command -v rocm-nic-check >/dev/null && rocm-nic-check' || true
 
 # rocHPL prints its results table (WR... lines) to stdout with no auto output file;
 # tee the full srun stdout+stderr into results/HPL.out so the score is captured.
@@ -151,6 +167,7 @@ srun --mpi="${SRUN_MPI}" --chdir="${RESULTS_DIR}" apptainer exec --rocm \
   -B "${AFF_HOST}:${AFF}" \
   "${APPTAINER_BIND_DAT[@]}" \
   "${APPTAINER_BIND_LIBDRM[@]}" \
+  "${APPTAINER_BIND_NIC[@]}" \
   "${SIF}" \
   /bin/bash -c "${INNER_CMD}" 2>&1 | tee "${RESULTS_DIR}/HPL.out"
 

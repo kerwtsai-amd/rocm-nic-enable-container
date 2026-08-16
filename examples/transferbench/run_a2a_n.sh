@@ -83,14 +83,31 @@ TB_ARGS=( a2a_n )
 ENV_KV="NUM_QUEUE_PAIRS=${NUM_QUEUE_PAIRS}"
 [[ -n "${CLOSEST_NIC:-}" ]] && ENV_KV="${ENV_KV},CLOSEST_NIC=${CLOSEST_NIC}"
 
-# Pre-flight: is the image's RDMA provider the one this host's kernel driver expects? A mismatch
+# The host's own userspace RDMA provider, bound over the image's when this node has one installed,
+# so the provider and the kernel driver it shares a private ABI with cannot disagree (see
+# scripts/nic-host-binds.sh). Empty on a host without one, and the image's own provider is then
+# used unchanged; ROCM_NIC_BIND=off forces that. Resolved here rather than at submit time because
+# the login node usually has no NIC -- and once, on this node, which assumes the homogeneous
+# partition a multi-node job needs anyway.
+BIND_NIC=()
+NIC_BINDS_SH="${NIC_BINDS_SH:-${REPO}/../../scripts/nic-host-binds.sh}"
+if [[ -r "${NIC_BINDS_SH}" ]]; then
+  read -r -a BIND_NIC <<< "$(bash "${NIC_BINDS_SH}")"
+else
+  echo "NOTE: ${NIC_BINDS_SH} not found; using the RDMA provider built into the image" >&2
+fi
+
+# Pre-flight: is the RDMA provider in play the one this host's kernel driver expects? A mismatch
 # hides the NICs from libibverbs, and a2a_n then dies inside ibv_reg_mr with nothing pointing at
-# the real cause. Warn and continue; the guard keeps it quiet on older images.
-apptainer exec "${SIF}" sh -c 'command -v rocm-nic-check >/dev/null && rocm-nic-check' || true
+# the real cause. Run with the binds above, so it reports what the ranks will actually load.
+# Warn and continue; the guard keeps it quiet on older images.
+apptainer exec "${BIND_NIC[@]}" "${SIF}" \
+  sh -c 'command -v rocm-nic-check >/dev/null && rocm-nic-check' || true
 
 srun --chdir="${RESULTS_DIR}" apptainer exec --rocm \
   --env "${ENV_KV}" \
   "${BIND_LIBDRM[@]}" \
+  "${BIND_NIC[@]}" \
   "${SIF}" \
   /opt/transferbench/TransferBench "${TB_ARGS[@]}" 2>&1 | tee "${RESULTS_DIR}/a2a_n.out"
 

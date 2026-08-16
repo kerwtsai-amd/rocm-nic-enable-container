@@ -14,6 +14,11 @@
 #          Warning: Driver ionic does not support the kernel ABI of 4 (supports 1 to 1)
 #      and then hides the device, so the workload fails much later in something like ibv_reg_mr.
 #
+# Question 1 is asked of what the image was built with, which stops being the truth the moment a
+# launcher binds the host's own provider over it (scripts/nic-host-binds.sh). That case is detected
+# rather than reported as a mismatch -- see host_bound() below. Question 2 is unaffected: it asks
+# the loaded provider, whichever one that turned out to be.
+#
 # Exit status is 1 on any mismatch, so a launcher can decide whether to continue.
 
 set -u
@@ -39,16 +44,35 @@ for p in ${ROCM_NIC_PROVIDERS:-}; do
     esac
 done
 
-if [ -z "${ROCM_NIC_PROVIDERS:-}" ]; then
+# Is this vendor's provider one the host bound in, rather than the one the image was built with?
+# Every bind Apptainer set up is in /proc/self/mountinfo, together with the host path it came from:
+#
+#   1123 1065 259:3 /usr/local/lib/libbnxt_re-rdmav34.so \
+#                   /usr/lib/x86_64-linux-gnu/libibverbs/libbnxt_re-rdmav34.so rw,... - ext4 ...
+#
+# Field 4 is that source, field 5 the mount point in here. The mount point is matched on the
+# library's base name rather than on the full provider filename because mount(2) resolves the
+# destination path: libionic's provider is installed as a symlink to ../libionic.so.1.1.<version>,
+# so a bind onto libionic-rdmav34.so is recorded against the file that symlink points at.
+host_bound() {
+    awk -v n="$1" '$5 ~ ("/lib" n "[-.]") { print $4; exit }' /proc/self/mountinfo 2>/dev/null
+}
+
+if [ -z "${ROCM_NIC_PROVIDERS:-}" ] && [ -z "$(host_bound ionic)$(host_bound bnxt_re)" ]; then
     info "image was built with PROVIDERS=none; relying on whatever providers the base image ships"
 else
     host_bnxt="$(cat /sys/module/bnxt_re/version 2>/dev/null)"
     if [ -n "${host_bnxt}" ]; then
-        if [ -z "${image_bnxt}" ]; then
+        bound_bnxt="$(host_bound bnxt_re)"
+        if [ -n "${bound_bnxt}" ]; then
+            info "bnxt_re provider bind-mounted from this host (${bound_bnxt}), so it matches driver ${host_bnxt} by construction"
+            [ -n "${image_bnxt}" ] && info "  the image's own ${image_bnxt} is shadowed for this run"
+        elif [ -z "${image_bnxt}" ]; then
             warn "host runs bnxt_re ${host_bnxt}, image carries no Broadcom provider (rebuild with BNXT=1)"
         elif [ "${image_bnxt}" != "${host_bnxt}" ]; then
             warn "bnxt_re MISMATCH: image ${image_bnxt}, host ${host_bnxt}"
             warn "  rebuild with: make base BNXT_VERSION=${host_bnxt}"
+            warn "  or bind the host's own provider in: scripts/nic-host-binds.sh --report"
         else
             info "bnxt_re ${image_bnxt} matches the host driver"
         fi
@@ -63,7 +87,11 @@ else
             break
         done
         image_bundle="${ROCM_NIC_IONIC_BUNDLE:-unknown}"
-        if [ -z "${image_ionic}" ]; then
+        bound_ionic="$(host_bound ionic)"
+        if [ -n "${bound_ionic}" ]; then
+            info "ionic provider bind-mounted from this host (${bound_ionic}), so it matches driver ${host_ionic_drv} by construction"
+            [ -n "${image_ionic}" ] && info "  the image's own ${image_ionic} is shadowed for this run"
+        elif [ -z "${image_ionic}" ]; then
             warn "host runs ionic_rdma ${host_ionic_drv}, image carries no AI NIC provider"
             warn "  rebuild with: make base AINIC_BUNDLE=${host_bundle:-<bundle>}"
         elif [ "${image_bundle}" = unknown ]; then
@@ -71,6 +99,7 @@ else
         elif [ "${image_bundle}" != "${host_bundle}" ]; then
             warn "ionic MISMATCH: image built from AI NIC bundle ${image_bundle}, host runs ${host_bundle} (driver ${host_ionic_drv})"
             warn "  rebuild with: make base AINIC_BUNDLE=${host_bundle}"
+            warn "  or bind the host's own provider in: scripts/nic-host-binds.sh --report"
         else
             info "ionic bundle ${image_bundle} (${image_ionic}) matches the host"
         fi
