@@ -1,11 +1,11 @@
 HPLinpack benchmark input file
-4-node MI355X (32 GPU x 288GB) — N scaled ~sqrt(mem) from HPL-4N.dat
+4-node MI355X (32 GPU x 288GB) — 540672*sqrt(4) = 1056*NB, NB=1024
 HPL.out      output file name (if any)
 6            device out (6=stdout,7=stderr,file)
 1            # of problems sizes (N)
-1088640      Ns
+1081344      Ns
 1            # of NBs
-640          NBs
+1024         NBs
 0            PMAP process mapping (0=Row-,1=Column-major)
 1            # of process grids (P x Q)
 4            Ps

@@ -18,3 +18,6 @@ run_*/
 
 # Byte-cache from the python helpers under examples/*/run/
 __pycache__/
+
+# Host-side rocHPL checkout compiled by examples/rochpl/run/build_host.sh
+examples/rochpl/rocHPL/

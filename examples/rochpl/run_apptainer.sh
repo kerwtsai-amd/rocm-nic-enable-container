@@ -44,6 +44,16 @@ SIF="${ROCHPL_SIF:-${REPO}/rochpl.sif}"
 HPL_INPUT="${HPL_INPUT:-}"
 NODES="${NODES:-1}"
 
+# Which run_rochpl gets measured, and what has to be mounted to provide it. The default is the one
+# baked into the image; point ROCHPL_BIN at a host build to iterate on rocHPL source without a
+# rebuild of the 8.6 GB image (run/build_host.sh compiles a checkout inside this same image):
+#   ROCHPL_EXTRA_BIND="-B ${PWD}/rocHPL:/work" ROCHPL_BIN=/work/build/run_rochpl ./run_apptainer.sh
+# The checkout has to land on /work exactly, not on some other path: CMAKE_INSTALL_PREFIX is
+# substituted into run_rochpl at configure time, so its rochpl_bin= line is an absolute
+# /work/build/rocHPL/bin/rochpl regardless of where the script itself is mounted.
+ROCHPL_BIN="${ROCHPL_BIN:-/opt/rochpl-src/build/run_rochpl}"
+ROCHPL_EXTRA_BIND="${ROCHPL_EXTRA_BIND:-}"
+
 # Slurm partition -- a placeholder from one site's configuration; set it to your own. Pick one
 # whose nodes are homogeneous: a multi-node job that spans two GPU generations crashes PMIx at
 # launch, so a mixed-hardware catch-all partition is the wrong choice here.
@@ -51,6 +61,17 @@ PARTITION="${PARTITION:-mi3008x}"
 
 if [[ -z "${HPL_INPUT}" ]]; then
   echo "ERROR: HPL_INPUT is required, e.g. NODES=2 HPL_INPUT=HPL-mi300x-2N.dat ./run_apptainer.sh" >&2
+  exit 1
+fi
+
+# A ROCHPL_BIN outside /opt/ can only be reached through a bind mount. Refuse instead of falling
+# back, because the fallback is invisible in the score: the run would quietly measure the image's
+# own binary while the caller labelled it as the host build's. That has already produced a set of
+# A/B numbers here where both arms were in fact the same binary.
+if [[ "${ROCHPL_BIN}" != /opt/* && -z "${ROCHPL_EXTRA_BIND}" ]]; then
+  echo "ERROR: ROCHPL_BIN=${ROCHPL_BIN} is not inside the image (/opt/...) and ROCHPL_EXTRA_BIND is empty," >&2
+  echo "       so nothing would provide it. Mount the build in as well, e.g." >&2
+  echo "       ROCHPL_EXTRA_BIND=\"-B \${PWD}/rocHPL:/work\" ROCHPL_BIN=/work/build/run_rochpl" >&2
   exit 1
 fi
 
@@ -82,6 +103,10 @@ if [[ -z "${SLURM_JOB_ID:-}" ]]; then
   RUN_DIR="${REPO}/logs/run_$(date +%Y%m%d_%H%M%S)_$$"
   mkdir -p "${RUN_DIR}/logs" "${RUN_DIR}/results"
   echo "Run directory: ${RUN_DIR} (nodes=${NODES}, P=${P} Q=${Q}, input=${HPL_INPUT}, partition=${PARTITION})"
+  echo "  binary: ${ROCHPL_BIN}   extra binds: ${ROCHPL_EXTRA_BIND:-(none)}"
+  # ROCHPL_BIN / ROCHPL_EXTRA_BIND are deliberately *not* named below: --export=ALL already carries
+  # them across from this environment, and the --export list is comma-separated, so a bind list like
+  # "-B a:b -B c:d" would be chopped at its spaces (and at any comma) if it were passed here.
   exec sbatch \
     --nodes="${NODES}" \
     --partition="${PARTITION}" \
@@ -105,7 +130,6 @@ TPN=$(echo "${TPN_RAW}" | sed -r 's/^([^.]+).*$/\1/; s/^[^0-9]*([0-9]+).*$/\1/')
 # GPU/NIC affinity wrapper (pins one GPU per rank + its closest RDMA NIC). Bound into container.
 AFF_HOST="${REPO}/run/gpu_affinity_wrapper.sh"
 AFF="/opt/gpu_affinity_wrapper.sh"
-ROCHPL_BIN="/opt/rochpl-src/build/run_rochpl"
 
 # Bind the .dat into the container and point rocHPL at it (Ns/NBs come from the file; -P/-Q
 # drive run_rochpl's binding). HPL_DAT was resolved and validated above.
@@ -139,6 +163,14 @@ if [[ -r /usr/share/libdrm/amdgpu.ids ]]; then
   APPTAINER_BIND_LIBDRM=( -B "/usr/share/libdrm:/opt/amdgpu/share/libdrm" )
 fi
 
+# Caller-supplied binds (typically a host rocHPL checkout at /work), kept as an array like the one
+# above so an empty value expands to nothing under set -u. read -a splits the "-B src:dst ..." list
+# on whitespace without the pathname expansion an unquoted ${ROCHPL_EXTRA_BIND} would also invite.
+APPTAINER_BIND_EXTRA=()
+if [[ -n "${ROCHPL_EXTRA_BIND}" ]]; then
+  read -r -a APPTAINER_BIND_EXTRA <<< "${ROCHPL_EXTRA_BIND}"
+fi
+
 # The host's own userspace RDMA provider, bound over the image's when this node has one installed,
 # so the provider and the kernel driver it shares a private ABI with cannot disagree (see
 # scripts/nic-host-binds.sh). Empty on a host without one, and the image's own provider is then
@@ -162,13 +194,20 @@ apptainer exec "${APPTAINER_BIND_NIC[@]}" "${SIF}" \
 
 # rocHPL prints its results table (WR... lines) to stdout with no auto output file;
 # tee the full srun stdout+stderr into results/HPL.out so the score is captured.
-srun --mpi="${SRUN_MPI}" --chdir="${RESULTS_DIR}" apptainer exec --rocm \
-  --pwd "${RESULTS_DIR}" \
-  -B "${AFF_HOST}:${AFF}" \
-  "${APPTAINER_BIND_DAT[@]}" \
-  "${APPTAINER_BIND_LIBDRM[@]}" \
-  "${APPTAINER_BIND_NIC[@]}" \
-  "${SIF}" \
-  /bin/bash -c "${INNER_CMD}" 2>&1 | tee "${RESULTS_DIR}/HPL.out"
+# The two provenance lines share that pipeline on purpose: a WR score is worthless six weeks later
+# if the file does not also say which run_rochpl produced it and what was mounted to supply it.
+{
+  echo "rochpl binary: ${ROCHPL_BIN}"
+  echo "extra binds:   ${ROCHPL_EXTRA_BIND:-(none)}"
+  srun --mpi="${SRUN_MPI}" --chdir="${RESULTS_DIR}" apptainer exec --rocm \
+    --pwd "${RESULTS_DIR}" \
+    -B "${AFF_HOST}:${AFF}" \
+    "${APPTAINER_BIND_DAT[@]}" \
+    "${APPTAINER_BIND_LIBDRM[@]}" \
+    "${APPTAINER_BIND_NIC[@]}" \
+    "${APPTAINER_BIND_EXTRA[@]}" \
+    "${SIF}" \
+    /bin/bash -c "${INNER_CMD}"
+} 2>&1 | tee "${RESULTS_DIR}/HPL.out"
 
 echo "rocHPL result: ${RESULTS_DIR}/HPL.out"

@@ -8,28 +8,113 @@ From: {{ BASE_IMAGE }}
 # BASE_IMAGE is resolved relative to the build working directory — build from the repo root
 # (the Makefile does this):  make rochpl   /   make rochpl EXAMPLE_BASE=base-rocm72.sif
 #
-# rocHPL's install.sh builds and bundles its own OpenMPI + UCX under tpl/, linking against the
-# base image's rdma-core/ibverbs so multi-node runs use bnxt_re RoCE.
+# The MPI stack is built as standalone components at fixed prefixes — UCX v1.18.0 -> /opt/ucx,
+# OpenMPI v5.0.7 -> /opt/openmpi — the same recipe, flags and versions as the rccl-tests image,
+# linked against the base image's rdma-core/ibverbs so multi-node runs use bnxt_re RoCE. rocHPL is
+# then pointed at that prefix with install.sh's --with-mpi, so install.sh does *not* clone and
+# build its own OpenMPI+UCX under tpl/.
+#
+# That is deliberate and is the reason /opt/openmpi exists as a prefix of its own: a host-side
+# rocHPL checkout bound in at /work and compiled inside this image only has to hand CMake
+# -DHPL_MPI_DIR=/opt/openmpi, so iterating on rocHPL C++ costs a one-minute recompile instead of
+# rebuilding the whole MPI stack (which is what a plain install.sh on a host checkout would do).
+# /opt/openmpi is the canonical MPI prefix for this image; keep it in step with rccl-tests.def.
 
 %environment
     export ROCM_ROOT=/opt/rocm
     export ROCM_PATH=/opt/rocm
+
+    export MPI_ROOT=/opt/openmpi
+    export UCX_ROOT=/opt/ucx
     export ROCHPL_ROOT=/opt/rochpl-src
-    export PATH="${ROCHPL_ROOT}/tpl/openmpi/bin:${ROCM_ROOT}/bin:${PATH}"
-    export LD_LIBRARY_PATH="${ROCHPL_ROOT}/tpl/openmpi/lib:${ROCM_ROOT}/lib:${ROCM_ROOT}/rocblas/lib"
+    export PATH="${MPI_ROOT}/bin:${ROCHPL_ROOT}/build:${ROCM_ROOT}/bin:${PATH}"
+    export LD_LIBRARY_PATH="${MPI_ROOT}/lib:${UCX_ROOT}/lib:${ROCM_ROOT}/lib:${ROCM_ROOT}/lib/rocblas"
 
 %post
     set -e
     export ROCM_ROOT=/opt/rocm
 
+    # UCX v1.18.0 -> /opt/ucx. Carries both the OpenMPI bootstrap and, multi-node, rocHPL's own
+    # point-to-point traffic over bnxt_re RoCE, so it is configured against ROCm for GPU-aware
+    # transfers. Same version and flags as the rccl-tests image.
+    cd /tmp && rm -rf ucx \
+    && git clone --depth 1 --branch v1.18.0 https://github.com/openucx/ucx.git ucx \
+    && cd ucx \
+    && ./autogen.sh && ./autogen.sh \
+    && mkdir build && cd build \
+    && ../contrib/configure-opt \
+        --prefix=/opt/ucx \
+        --with-rocm="${ROCM_ROOT}" \
+        --without-knem --without-cuda --without-java \
+    && make -j$(nproc) \
+    && make install \
+    && test -f /opt/ucx/lib/libuct.so && test -f /opt/ucx/lib/libucp.so \
+    && cd /tmp && rm -rf ucx
+
+    # OpenMPI v5.0.7 -> /opt/openmpi (RDMA via UCX; RoCE handled by UCX, so --without-verbs).
+    cd /tmp && rm -rf openmpi \
+    && git clone --depth 1 --branch v5.0.7 --recursive https://github.com/open-mpi/ompi.git openmpi \
+    && cd openmpi \
+    && ./autogen.pl \
+    && mkdir build && cd build \
+    && ../configure \
+        --prefix=/opt/openmpi \
+        --with-ucx=/opt/ucx \
+        --without-verbs \
+        --disable-man-pages \
+        --enable-mca-no-build=btl-uct \
+    && make -j$(nproc) \
+    && make install \
+    && test -x /opt/openmpi/bin/mpicxx \
+    && cd /tmp && rm -rf openmpi
+
+    # Make UCX/OpenMPI discoverable for the build below and at runtime. ld.so.conf rather than
+    # LD_LIBRARY_PATH alone, because a host-built rocHPL's run_rochpl rewrites LD_LIBRARY_PATH from
+    # its own CMake-substituted values before exec'ing the binary.
+    echo "/opt/ucx/lib"     >  /etc/ld.so.conf.d/ucx.conf
+    echo "/opt/openmpi/lib" >  /etc/ld.so.conf.d/openmpi.conf
+    ldconfig
+    export PATH="/opt/openmpi/bin:${PATH}"
+
+    # rocHPL -> /opt/rochpl-src, built against /opt/openmpi. install.sh only clones+builds its own
+    # tpl/openmpi when --with-mpi is left at its "tpl/openmpi" default; giving it a path instead
+    # skips that entirely and just forwards -DHPL_MPI_DIR=<path> to CMake, which sets MPI_HOME for
+    # find_package(MPI) (cmake/Dependencies.cmake) and adds <path>/include to the include dirs.
+    #
+    # --prefix is relative, so CMake absolutizes it against the build directory: the install lands
+    # in /opt/rochpl-src/build/rocHPL, and CMAKE_INSTALL_PREFIX is substituted into
+    # scripts/run_rochpl.in at configure time, giving the launcher's default binary
+    # /opt/rochpl-src/build/run_rochpl an absolute rochpl_bin=/opt/rochpl-src/build/rocHPL/bin/rochpl.
+    #
+    # --with-mpi-gtl is left alone on purpose: it links Cray MPICH's libmpi_gtl_hsa (see the
+    # MPI_GTL block in CMakeLists.txt) for GPU-aware MPI on Slingshot. OpenMPI does GPU-aware
+    # transfers through UCX, so there is no GTL to point at here.
     mkdir -p /opt/rochpl-src
     cd /opt/rochpl-src
-    git clone --depth 1 https://github.com/ROCm/rocHPL.git . \
+    git clone --depth 1 --branch fix-pdpancrN-l1-offset https://github.com/kerwtsai-amd/rocHPL.git . \
     && chmod +x install.sh \
     && ./install.sh \
         --with-rocm="${ROCM_ROOT}" \
         --with-rocblas="${ROCM_ROOT}/rocblas" \
+        --with-mpi=/opt/openmpi \
         --prefix rocHPL
+
+    # Compatibility aliases. Host checkouts and scripts configured against the old bundled layout
+    # named /opt/rochpl-src/tpl/{openmpi,ucx}; keep those paths resolving to the real prefixes so an
+    # already-configured build directory does not have to be thrown away. New builds should use
+    # /opt/openmpi. Created after the clone, which requires an empty /opt/rochpl-src.
+    mkdir -p /opt/rochpl-src/tpl
+    ln -sfn /opt/ucx     /opt/rochpl-src/tpl/ucx
+    ln -sfn /opt/openmpi /opt/rochpl-src/tpl/openmpi
+
+    # Fail the build rather than the benchmark: assert the launcher's default binary exists, that
+    # run_rochpl points at the installed copy, and that nothing linked a bundled MPI.
+    test -x /opt/rochpl-src/build/rocHPL/bin/rochpl || { echo "ERROR: rochpl binary not installed"; exit 1; }
+    test -x /opt/rochpl-src/build/run_rochpl        || { echo "ERROR: run_rochpl not generated"; exit 1; }
+    grep -qx 'rochpl_bin=/opt/rochpl-src/build/rocHPL/bin/rochpl' /opt/rochpl-src/build/run_rochpl \
+        || { echo "ERROR: run_rochpl does not point at /opt/rochpl-src/build/rocHPL/bin/rochpl"; exit 1; }
+    ldd /opt/rochpl-src/build/rocHPL/bin/rochpl | grep -q 'libmpi.so.40 => /opt/openmpi/lib/' \
+        || { echo "ERROR: rochpl is not linked against /opt/openmpi"; exit 1; }
 
 %runscript
     exec /bin/bash "$@"
